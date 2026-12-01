@@ -280,11 +280,7 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     backend, specials_added, pattern, npattern, intra = plan
     if encode_kwargs.get("add_special_tokens", True) and specials_added:
         return tokenizer.encode(text, **encode_kwargs)
-    if (
-        backend.truncation is not None
-        or backend.padding is not None
-        or backend.encode_special_tokens
-    ):
+    if backend.encode_special_tokens:
         return tokenizer.encode(text, **encode_kwargs)
     chunks = split_prompt(text, pattern, npattern, intra)
     if len(chunks) < 2:
@@ -293,6 +289,7 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
     check = _parallel_ok is None
     if check:
         w0, c0 = time.perf_counter(), time.process_time()
+    _clear_padding_and_truncation(backend)
     encodings = backend.encode_batch(chunks, add_special_tokens=False)
     if check:
         wall, cpu = time.perf_counter() - w0, time.process_time() - c0
@@ -306,6 +303,16 @@ def parallel_prompt_encode(tokenizer, text, encode_kwargs=None):
                 "tokenizers used its pool); using the original encode."
             )
     return list(chain.from_iterable(e.ids for e in encodings))
+
+
+def _clear_padding_and_truncation(backend):
+    """Clear what a padded or truncated call on the shared tokenizer (a
+    multimodal processor's padding=True) leaves on the backend, as
+    `tokenizer.encode` does before encoding."""
+    if backend.padding is not None:
+        backend.no_padding()
+    if backend.truncation is not None:
+        backend.no_truncation()
 
 
 def _cuts_at(token, added_tokens):
@@ -395,6 +402,7 @@ class _SegmentEncoder:
             )
             chunks.extend(pieces)
             counts.append(len(pieces))
+        _clear_padding_and_truncation(self.backend)
         encodings = self.backend.encode_batch(chunks, add_special_tokens=False)
         encoded, start = {}, 0
         for text, count in zip(texts, counts):
@@ -441,8 +449,6 @@ def encode_prompt_segments(tokenizer, segments, encode_kwargs=None):
     if (
         encoder is None
         or (encode_kwargs.get("add_special_tokens", True) and encoder.specials_added)
-        or encoder.backend.truncation is not None
-        or encoder.backend.padding is not None
         or encoder.backend.encode_special_tokens
     ):
         return parallel_prompt_encode(tokenizer, "".join(segments), encode_kwargs)

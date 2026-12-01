@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # V1 launch shape for official deepseek-ai/DeepSeek-V4.1-Flash on 8xV100.
 # Bind is the same as Qwen: 0.0.0.0:11435 (SGLANG_V100_HOST/PORT).
-# Mixed MXFP4 experts + MXFP8 dense (packed e4m3+UE8M0 on SM70; GEMV at decode).
+# Mixed MXFP4 experts + MXFP8 dense (packed e4m3+UE8M0 on SM70; tensor-core kernel up to 32 rows).
 # SGLANG_DSV41_MXFP8_W8A16=0 unpacks dense MXFP8 to FP16.
 set -euo pipefail
 
@@ -104,8 +104,10 @@ if [[ "${SGLANG_DSV41_DSPARK}" == "1" ]]; then
   # T=6 TARGET_VERIFY is packed CSA2 (no positions[0].item()).
   # Capture CSA2+mHC in the verify graph. Rollback 1 if capture hits a host sync.
   export SGLANG_DSV41_EAGER_CSA2_HC="${SGLANG_DSV41_EAGER_CSA2_HC:-0}"
-  # D15-0: 0.99 spends slack on KV; T=6 verify capture then OOMs unpacking
-  # Engram MXFP8 wkv (~300 MiB, relaunch115). Spill 13 frees ~0.7 GiB at
+  # D15-0: 0.99 spends slack on KV; T=6 verify capture then OOMed unpacking
+  # Engram MXFP8 wkv (~300 MiB, relaunch115). Verify reads it packed now;
+  # prefill above 32 rows still unpacks it, so the headroom is still needed.
+  # Spill 13 frees ~0.7 GiB at
   # load, but mem-fraction vacuums that into the KV pool — leftover for
   # the unpack stays ~12% of pre-load. 0.88 left TP7 with 284 MiB free
   # on a 461-token sticky prefill (need 300; 2026-09-20 manual eval).

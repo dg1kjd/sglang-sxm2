@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Serve RadixArk/Qwen3.8-Flash-Next-NVFP4 (Qwen4-arch, NVFP4 W4A16, E5M2 KV)
-# on a 4x V100 NVLink domain. No conda, no docker — plain venv.
+# Serve Qwen3.8-Flash-Next (Qwen4-arch) on a 4x V100 NVLink domain, from
+# local-inference-lab/Qwen3.8-Flash-Next-NVFP4 (QAD-trained): NVFP4 experts and
+# PLE table (kept 4-bit on the host), MXFP8 dense layers, fp16 KV cache.
+# No conda, no docker — plain venv.
 #
 # Before the FIRST serve, run the (GPU-touching) validation once:
 #   bash scripts/smoke_v100.sh
@@ -10,7 +12,7 @@
 #   bash scripts/serve_qwen38_flash_next_nvfp4_v100.sh mtp       # + built-in MTP-3/4
 #
 # Env overrides:
-#   FLASH_NEXT_MODEL=/path/to/Qwen3.8-Flash-Next-NVFP4   (required)
+#   FLASH_NEXT_MODEL=/path/to/Qwen3.8-Flash-Next-NVFP4-QAD   (required)
 #   SGLANG_V100_VENV=/path/to/venv                       (default: $HOME/sglang-v100-venv)
 #   FLASH_NEXT_GPUS=0,1,2,3    (one 4-GPU NVLink domain)
 #   SGLANG_V100_HOST=0.0.0.0          (shared with DSV41)
@@ -29,7 +31,7 @@ VENV="${SGLANG_V100_VENV:-$HOME/sglang-v100-venv}"
 [[ -x "$VENV/bin/python" ]] || { echo "no venv at $VENV; set SGLANG_V100_VENV" >&2; exit 1; }
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${FLASH_NEXT_MODEL:-}"
-[[ -n "$MODEL" ]] || { echo "set FLASH_NEXT_MODEL to the Qwen3.8-Flash-Next-NVFP4 checkout" >&2; exit 1; }
+[[ -n "$MODEL" ]] || { echo "set FLASH_NEXT_MODEL to the Qwen3.8-Flash-Next-NVFP4-QAD download" >&2; exit 1; }
 [[ -f "$MODEL/config.json" ]] || { echo "no config.json at $MODEL" >&2; exit 1; }
 
 export CUDA_VISIBLE_DEVICES="${FLASH_NEXT_GPUS:-0,1,2,3}"
@@ -65,6 +67,9 @@ export SGLANG_CUSTOM_ALLREDUCE_ALGO=1stage
 export SGLANG_MAMBA_CONV_DTYPE=float16
 export SGLANG_MAMBA_SSM_DTYPE=float16
 export SGLANG_SM70_FORCE_FP16=1
+# The MXFP8 dense layers stay 8-bit with the SM70 tensor-core kernel up to
+# 32 rows (KV pool +17%). 0 unpacks them to fp16 at load.
+export SGLANG_DSV41_MXFP8_W8A16="${SGLANG_DSV41_MXFP8_W8A16:-1}"
 # Measured batch-one Volta projections and Qwen fusions. Set either to 0
 # before launch to select the previous implementation for comparisons.
 export SGLANG_SM70_DENSE_GEMV="${SGLANG_SM70_DENSE_GEMV:-1}"
@@ -74,6 +79,8 @@ export SGLANG_SM70_QWEN_FUSIONS="${SGLANG_SM70_QWEN_FUSIONS:-1}"
 # sparse, for comparisons.
 export SGLANG_SM70_QSA_DENSE_PREFILL_MAX_TOKENS="${SGLANG_SM70_QSA_DENSE_PREFILL_MAX_TOKENS:-8192}"
 export SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0
+# No NUMA bind: with the host cache tier, binding each rank's memory to the
+# GPUs' node swap-stormed (moved here from the --hicache-size note).
 export SGLANG_NUMA_BIND_V2=0
 # V100 runtime pin is sglang-kernel 0.4.6.post1, not upstream 0.4.7.
 export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK="${SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK:-1}"
@@ -100,20 +107,24 @@ export SGLANG_HICACHE_FILE_BACKEND_ENABLE_METADATA_CACHE="${SGLANG_HICACHE_FILE_
 export SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE="${SGLANG_HICACHE_FILE_BACKEND_MAX_SIZE:-37.5G}"
 export SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE="${SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE:-64G}"
 # The file tier outlives the engine, and it takes any stored page of the right
-# size as valid. When a fix changes what a correct page holds, raise
-# HICACHE_PAGE_EPOCH: this model's pages written under another epoch are then
-# removed once, at the next launch, and recomputed on demand.
+# size as valid. Its pages are keyed by the served name, which does not change
+# with the weights, so the marker records the page epoch and the weights (a hash of
+# config.json and the safetensors index). When either changes, this model's
+# pages are removed once, at the next launch, and recomputed on demand. When a
+# fix changes what a correct page holds, raise HICACHE_PAGE_EPOCH.
 #   2 (2026-11): QSA pending-ring fix. With MTP on, earlier trees could store
 #     wrong compressed index keys for decoded tokens.
 SERVED_NAME=qwen38next-nvfp4
 HICACHE_PAGE_EPOCH=2
+_weights_id=$(cat "$MODEL/config.json" "$MODEL"/*.safetensors.index.json 2>/dev/null | sha256sum | cut -c1-16)
+_page_mark="$HICACHE_PAGE_EPOCH weights $_weights_id"
 _page_dir="$SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR"
 _epoch_file="$_page_dir/.$SERVED_NAME.page-epoch"
 mkdir -p "$_page_dir"
-if [[ "$(cat "$_epoch_file" 2>/dev/null || true)" != "$HICACHE_PAGE_EPOCH" ]]; then
+if [[ "$(cat "$_epoch_file" 2>/dev/null || true)" != "$_page_mark" ]]; then
   _removed=$(find "$_page_dir" -maxdepth 1 -type f -name "*_${SERVED_NAME}_*.bin" -print -delete | wc -l)
-  (( _removed == 0 )) || echo "HiCache file tier: removed $_removed files written before page epoch $HICACHE_PAGE_EPOCH from $_page_dir" >&2
-  echo "$HICACHE_PAGE_EPOCH" > "$_epoch_file"
+  (( _removed == 0 )) || echo "HiCache file tier: removed $_removed files written under another page epoch or other weights from $_page_dir" >&2
+  echo "$_page_mark" > "$_epoch_file"
 fi
 
 # Docker-v2 tested sizing (README: 4 live requests, full 262K context)
@@ -181,19 +192,15 @@ args=(
   # spill (file backend -> SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR). Shared
   # prefixes across agents/requests become a host/disk hit instead of a full
   # recompute. Mamba-aware via HiMambaRadixCache (host KV + host mamba pools).
-  # NOTE: --hicache-size N is PER-RANK and applies to BOTH the host KV pool AND
-  # the host Mamba pool, so total = N * 2 * 4 ranks = 8N GB. N=16 -> 128G total
-  # left only ~2G free (thrash-prone); N=8 -> 64G total, ~60G+ headroom. Safe
-  # ONLY with SGLANG_NUMA_BIND_V2=0 (host memory interleaves across both nodes;
-  # with the default node1 membind this swap-stormed). Disk tier = catch-all.
+  # NOTE: --hicache-size N is PER-RANK and is split between the host pools in
+  # proportion to their GPU pools: host KV, QSA indexer and host Mamba cache
+  # (N=8: 6.8 + 0.4 + 0.7 GB per rank), so total = N * 4 ranks = 4N GB.
+  # (An older note here counted it twice, 8N GB.) Disk tier = catch-all.
   --enable-hierarchical-cache
-  # Host-tier pool size is PER-RANK (GB): total = N * 2 pools (KV+Mamba) * 4
-  # ranks * dp replicas. SGLang asserts the host pool > the device (GPU KV)
-  # pool in TOKENS (memory_pool_host.py:254/:1302). The device KV pool is
-  # 694k tokens/rank; N=5 clears it by only ~23% (the secondary KV pool in
-  # build_hybrid_mamba_stack) and measured RACY (asserted once, passed on
-  # retry -> latent crash-loop), so default to the proven-good N=8 (~2x
-  # margin, the single-replica value) -> no flap.
+  # Host-tier pool size is PER-RANK (GB): total = N * 4 ranks * dp replicas.
+  # The host KV pool should hold more tokens than the GPU KV pool (SGLang
+  # warns otherwise; an older build asserted, and N=5 tripped it once). N=8
+  # gives 511,552 host tokens for the 441,536-token GPU pool (QAD, 0.86).
   #
   # FILE TIER WRITE POLICY = write_back (2026-08-31, after reboot): the
   # default write_through was measured catastrophically wrong for this
@@ -279,9 +286,9 @@ args=(
   # read. Deliberately NOT adding --enable-metrics-for-all-schedulers: per-rank
   # instrumentation adds per-step overhead and we run DP1 (one replica).
   --enable-metrics
-  # Explicit on V100 (fp16): the 51 GB PLE n-gram table must sit in host
-  # memory. Without offload it is created on GPU and OOMs at ~31.5 GiB/rank
-  # during create_weights.
+  # Explicit on V100 (fp16): the PLE n-gram table must sit in host memory
+  # (26.8 GiB in NVFP4, decoded in the gather). Without offload
+  # it is created on GPU and OOMs at ~31.5 GiB/rank during create_weights.
   --ple-offload-embedding
   # Builds FlashInfer's sampling kernels before serving (JIT, ~90 s when cold).
   --warmups sampling

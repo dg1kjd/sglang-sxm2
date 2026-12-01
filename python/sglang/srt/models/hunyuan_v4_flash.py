@@ -12,7 +12,6 @@ adds:
 """
 
 import logging
-import os
 import re
 from copy import copy
 from typing import Iterable, Optional, Tuple
@@ -98,16 +97,6 @@ logger = logging.getLogger(__name__)
 
 INDEX_DIM = 128
 FP8_MAX = 448.0
-# Debug: dump per-layer residual streams of extend batches on TP rank 0.
-_DUMP_DIR = os.environ.get("SGLANG_HY4F_DUMP_DIR")
-_dump_state = {"step": 0, "tensors": None}
-
-
-def _dump(name: str, tensor: torch.Tensor) -> None:
-    if _dump_state["tensors"] is not None:
-        _dump_state["tensors"][name] = tensor.detach().float().cpu()
-
-
 def _maybe_all_reduce(x: torch.Tensor) -> torch.Tensor:
     if get_tensor_model_parallel_world_size() > 1:
         return tensor_model_parallel_all_reduce(x)
@@ -1455,7 +1444,6 @@ class HYV4FlashDecoderLayer(nn.Module):
             residual, x, post = self._ihc_pre(
                 self.hc_attn_layer, self.input_layernorm, hidden_states, *pending
             )
-        _dump(f"{self.layer_id}.attn_in", x)
         context = get_attn_tp_context()
         context.set_attn_inputs(
             AttentionInputs(x, forward_batch, self.self_attn.prepare_qkv_latent)
@@ -1470,7 +1458,6 @@ class HYV4FlashDecoderLayer(nn.Module):
             )
         finally:
             context.clear_attn_inputs()
-        _dump(f"{self.layer_id}.attn_out", x)
         residual, x, post = self._ihc_pre(
             self.hc_mlp_layer,
             self.post_attention_layernorm,
@@ -1479,10 +1466,7 @@ class HYV4FlashDecoderLayer(nn.Module):
             post,
             self.self_attn.out_norm if defer_norm else None,
         )
-        _dump(f"{self.layer_id}.after_attn", residual)
-        _dump(f"{self.layer_id}.mlp_in", x)
         x = self.mlp(x, forward_batch, apply_out_norm=not defer_norm)
-        _dump(f"{self.layer_id}.mlp_out", x)
         return residual, (x, post, self.mlp.out_norm if defer_norm else None)
 
 
@@ -1548,18 +1532,9 @@ class HYV4FlashModel(nn.Module):
         )
         if self.rope_store is not None and not forward_batch.forward_mode.is_idle():
             self.rope_store.write(positions, forward_batch.out_cache_loc)
-        dumping = (
-            _DUMP_DIR is not None
-            and forward_batch.forward_mode.is_extend()
-            and get_tensor_model_parallel_rank() == 0
-        )
-        if dumping:
-            _dump_state["tensors"] = {"input_ids": input_ids.cpu()}
         hashes = None
         if self.engram_hasher is not None:
             hashes = self.engram_hasher(input_ids, forward_batch, mm_pad_ids)
-            if dumping:
-                _dump_state["tensors"]["hashes"] = hashes.cpu()
         forward_batch.hy4f_layouts = {}
         zero_allocator = BumpAllocator(
             buffer_size=2 * len(self.layers),
@@ -1580,16 +1555,7 @@ class HYV4FlashModel(nn.Module):
                 pending,
             )
         hidden_states = HYV4FlashDecoderLayer._finish_post(hidden_states, pending)
-        out = self.hc_head(hidden_states, self.norm)
-        if dumping:
-            _dump("final", out)
-            torch.save(
-                _dump_state["tensors"],
-                os.path.join(_DUMP_DIR, f"extend_{_dump_state['step']}.pt"),
-            )
-            _dump_state["step"] += 1
-            _dump_state["tensors"] = None
-        return out
+        return self.hc_head(hidden_states, self.norm)
 
 
 _STACKED_NVFP4_EXPERT_RE = re.compile(

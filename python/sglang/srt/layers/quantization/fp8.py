@@ -83,6 +83,7 @@ from sglang.srt.layers.quantization.fp8_utils import (
     use_aiter_bpreshuffle_gemm,
 )
 from sglang.srt.layers.quantization.kv_cache import BaseKVCacheMethod
+from sglang.srt.layers.quantization.kvfp4_tensor import E2M1_VALUES
 from sglang.srt.layers.quantization.marlin_utils_fp8 import (
     prepare_fp8_layer_for_marlin,
     prepare_mxfp8_layer_for_sm70_marlin,
@@ -208,27 +209,7 @@ ACTIVATION_SCHEMES = ["static", "dynamic"]
 logger = logging.getLogger(__name__)
 _DENSE_MXSCALE_LOGGED: set = set()
 
-DSV4_DEQUANT_FP4_TABLE = torch.tensor(
-    [
-        0.0,
-        0.5,
-        1.0,
-        1.5,
-        2.0,
-        3.0,
-        4.0,
-        6.0,
-        -0.0,
-        -0.5,
-        -1.0,
-        -1.5,
-        -2.0,
-        -3.0,
-        -4.0,
-        -6.0,
-    ],
-    dtype=torch.float32,
-)
+DSV4_DEQUANT_FP4_TABLE = torch.tensor(E2M1_VALUES, dtype=torch.float32)
 
 
 def cast_e2m1fn_to_e4m3fn(
@@ -570,7 +551,7 @@ class Fp8LinearMethod(LinearMethodBase):
         self.use_marlin = False
         self.use_sm70_turbomind = False
         if _is_cuda:
-            force_marlin = get_bool_env_var("SGLANG_FORCE_FP8_MARLIN")
+            force_marlin = envs.SGLANG_FORCE_FP8_MARLIN.get()
             if not force_marlin:
                 self.use_sm70_turbomind = can_use_sm70_turbomind_fp8(
                     self.quant_config.weight_block_size
@@ -888,6 +869,17 @@ class Fp8LinearMethod(LinearMethodBase):
             if get_platform().is_sm70:
                 layer.weight_block_size = self.quant_config.weight_block_size
                 prepare_mxfp8_layer_for_sm70_marlin(layer)
+                if getattr(layer, "_sm70_mxfp8_dequant_fp16", False) and hasattr(
+                    layer, "quant_method"
+                ):
+                    # The weight is plain fp16 now: run it like an unquantized
+                    # layer so the SM70 dense GEMV / gate-up fusions apply.
+                    from sglang.srt.layers.quantization.unquant import (
+                        UnquantizedLinearMethod,
+                    )
+
+                    layer.quant_method = UnquantizedLinearMethod()
+                    layer.quant_method.process_weights_after_loading(layer)
                 return
             self._process_mxfp8_linear_weight_scale(layer)
             return
@@ -1491,9 +1483,7 @@ class Fp8LinearMethod(LinearMethodBase):
             scale = getattr(layer, "weight_scale_inv", None)
             if scale is None:
                 scale = layer.weight_scale
-            return sm70_dsv41_mxfp8_linear(
-                x, layer.weight, scale, bias, owner=layer
-            )
+            return sm70_dsv41_mxfp8_linear(x, layer.weight, scale, bias)
 
         if getattr(layer, "_sm70_mxfp8_dequant_fp16", False):
             if isinstance(x, tuple):
@@ -3365,6 +3355,16 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         if moe_runner_backend.is_auto():
             if self.is_deepgemm_moe_runner_backend_enabled():
                 moe_runner_backend = MoeRunnerBackend.DEEP_GEMM
+            elif (
+                _is_gfx1250_supported
+                and _use_aiter
+                and not (self.is_fp4_expert or self.use_mxfp8 or _use_hip_int4)
+            ):
+                # aiter's only gfx1250 MoE kernel takes MXFP4 weights.
+                logger.warning_once(
+                    "aiter has no FP8 MoE kernel on gfx1250; using the triton runner."
+                )
+                moe_runner_backend = MoeRunnerBackend.TRITON
             elif (
                 _is_hip
                 and (_use_aiter or _use_hip_int4)

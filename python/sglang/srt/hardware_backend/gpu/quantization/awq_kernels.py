@@ -21,7 +21,7 @@ from sglang.srt.layers.quantization.marlin_utils import (
     moe_awq_to_sm70_marlin_zero_points_float,
     sm70_marlin_moe_logical_scales,
 )
-from sglang.srt.layers.quantization.utils import get_scalar_types, replace_parameter
+from sglang.srt.layers.quantization.utils import replace_parameter
 from sglang.srt.utils import is_hip, is_xpu
 from sglang.kernels.sm70_paths import sm70_prebuilt
 
@@ -231,8 +231,6 @@ else:
             )
         except ImportError:
             pass
-
-_, scalar_types = get_scalar_types()
 
 
 class AWQLinearKernel:

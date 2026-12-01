@@ -37,6 +37,7 @@ from sglang.srt.layers.utils.multi_platform import MultiPlatformOp
 from sglang.srt.model_executor.runner_utils.capture_mode import get_is_capture_mode
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_npu
+from sglang.srt.utils.device import is_gfx95_supported
 
 _is_npu = is_npu()
 
@@ -864,21 +865,21 @@ class QSAIndexer(MultiPlatformOp):
             and self.index_n_heads == 4
             and self.index_head_dim == 128
         )
-        decode_head_alignment = self.index_n_heads if is_sm70_indexer else 8
+        # The tilelang decode MQA kernel needs query heads in multiples of 8.
+        q_heads_padded = ((self.index_n_heads + 7) // 8) * 8
+        if is_sm70_indexer:
+            # The exact Volta path consumes the four real heads directly.
+            q_heads_padded = self.index_n_heads
+        elif is_gfx95_supported():
+            # Pad to the kernel's 16-wide MFMA here so the decode wrapper need not copy Q.
+            q_heads_padded = ((self.index_n_heads + 15) // 16) * 16
         q, token_k, state_stored = self.project_qk(
             hidden_states,
             positions,
             pool=indexer_metadata.token_to_kv_pool,
             cache_loc=state_slots,
             q_heads_padded=(
-                # The exact Volta path consumes the four real heads directly;
-                # TileLang on newer GPUs needs an eight-head multiple. Write
-                # any padding in fused prep instead of allocating a cat later.
-                (
-                    (self.index_n_heads + decode_head_alignment - 1)
-                    // decode_head_alignment
-                    * decode_head_alignment
-                )
+                q_heads_padded
                 if (forward_mode.is_decode() or is_target_verify or is_draft_extend)
                 else None
             ),

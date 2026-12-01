@@ -475,3 +475,103 @@ if __name__ == "__main__":
     import sys
 
     sys.exit(pytest.main([__file__, "-v", "-s"]))
+
+
+_E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
+
+
+def _expand_nvfp4_rows(table, embedding_dim, fold, dtype):
+    """The loader's 16-bit expansion of packed NVFP4 rows (codes, then scales)."""
+    half = embedding_dim // 2
+    packed, scales = table[:, :half], table[:, half:].view(torch.float8_e4m3fn)
+    codes = torch.stack([packed & 0x0F, packed >> 4], dim=-1).reshape(len(table), -1)
+    values = _E2M1[(codes & 7).long()]
+    values = torch.where((codes & 8) != 0, -values, values)
+    values = values.view(len(table), scales.shape[1], 16) * scales.float().unsqueeze(-1)
+    return (values.view(len(table), embedding_dim) / fold).to(dtype)
+
+
+def _nvfp4_offloaded(rows, embedding_dim, scale_dtype, **kwargs):
+    source = _make_source_embedding(embedding_dim=embedding_dim, **kwargs)
+    source.weight_scale = torch.ones(1, dtype=scale_dtype, device=DEVICE)
+    offloaded = Qwen4ExpPinnedHostEmbedding(source, nvfp4=True)
+    assert offloaded.weight.dtype == torch.uint8
+    assert offloaded.weight.shape == (
+        source.num_embeddings_per_partition,
+        embedding_dim // 2 + embedding_dim // 16,
+    )
+    assert offloaded.weight.is_pinned()
+    offloaded.weight.data.copy_(rows)
+    return offloaded
+
+
+@pytest.mark.parametrize("emit_dtype", [torch.float16, torch.bfloat16])
+def test_qwen4_ple_nvfp4_gather_matches_expansion_for_every_code_and_scale(emit_dtype):
+    """Every E4M3 block scale except NaN, each with all 16 E2M1 codes, decodes to
+    the loader's 16-bit expansion bit for bit (signed zeros included)."""
+    torch.set_default_dtype(emit_dtype)
+    embedding_dim = 160
+    half, groups = embedding_dim // 2, embedding_dim // 16
+    scale_bytes = torch.tensor(
+        [b for b in range(256) if b & 0x7F != 0x7F], dtype=torch.uint8
+    )
+    n_rows = (len(scale_bytes) + groups - 1) // groups
+    scales = scale_bytes.repeat(2)[: n_rows * groups].view(n_rows, groups)
+    # Each group of 16 values holds the codes 0..15 in a row-dependent order.
+    codes = torch.stack(
+        [(torch.arange(embedding_dim) + 3 * r) % 16 for r in range(n_rows)]
+    ).to(torch.uint8)
+    packed = codes[:, 0::2] | (codes[:, 1::2] << 4)
+    table = torch.cat([packed, scales], dim=1)
+
+    offloaded = _nvfp4_offloaded(
+        table,
+        embedding_dim,
+        emit_dtype,
+        vocab_end=n_rows,
+        org_vocab_size=n_rows,
+    )
+    fold = 16.0 if emit_dtype == torch.float16 else 1.0
+    assert offloaded.nvfp4_row_fold == fold
+    expected = _expand_nvfp4_rows(table, embedding_dim, fold, emit_dtype)
+    actual = offloaded(torch.arange(n_rows, device=DEVICE)).cpu()
+    assert actual.dtype == emit_dtype
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_qwen4_ple_nvfp4_gather_shard_boundaries_and_out_buffer():
+    torch.set_default_dtype(torch.float16)
+    embedding_dim = 32
+    generator = torch.Generator().manual_seed(0)
+    table = torch.randint(0, 256, (4, 18), dtype=torch.uint8, generator=generator)
+    # Keep the block scales finite (0x7F / 0xFF are NaN in E4M3FN).
+    table[:, 16:] &= 0x77
+    offloaded = _nvfp4_offloaded(
+        table,
+        embedding_dim,
+        torch.float16,
+        vocab_start=4,
+        vocab_end=8,
+        org_vocab_size=8,
+        tp_size=2,
+    )
+    rows = _expand_nvfp4_rows(table, embedding_dim, 16.0, torch.float16).to(DEVICE)
+
+    ids = torch.tensor([[-1, 3, 4], [7, 8, 100]], device=DEVICE)
+    output = torch.full(
+        (*ids.shape, embedding_dim), torch.nan, dtype=torch.float16, device=DEVICE
+    )
+    actual = offloaded.gather(ids, out=output)
+    expected = torch.zeros_like(output)
+    expected[0, 2] = rows[0]
+    expected[1, 0] = rows[3]
+
+    assert actual.data_ptr() == output.data_ptr()
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+
+
+def test_qwen4_ple_nvfp4_rejects_rows_without_whole_blocks():
+    source = _make_source_embedding(embedding_dim=24)
+    source.weight_scale = torch.ones(1, dtype=torch.float16, device=DEVICE)
+    with pytest.raises(ValueError, match="multiple of 16"):
+        Qwen4ExpPinnedHostEmbedding(source, nvfp4=True)

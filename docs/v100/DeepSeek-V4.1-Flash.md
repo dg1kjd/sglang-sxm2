@@ -46,19 +46,21 @@ Before each launch:
 
 ## Measured performance
 
-Rows dated 2026-10-05 are streamed chat requests on `scripts/serve_dsv41_v100.sh` as committed, with the expert cold set. "Per step" is decoded tokens per verify step, at most 6 with DSpark's 5 draft tokens. Undated rows are 2026-09-24, `llm-decode-bench` 0.6.2, temperature 0. All use the 8-card recipe (DSpark on, sticky last-seq, radix cache off, advertised 256k, `np=1`). The ship script pins `--max-running-requests 1`.
+Rows dated 2026-11-30 and 2026-10-05 are streamed chat requests on `scripts/serve_dsv41_v100.sh` as committed, with the expert cold set. The 2026-11-30 rows include the SM70 MXFP8 tensor-core kernel for the dense layers. "Per step" is decoded tokens per verify step, at most 6 with DSpark's 5 draft tokens. Undated rows are 2026-09-24, `llm-decode-bench` 0.6.2, temperature 0. All use the 8-card recipe (DSpark on, sticky last-seq, radix cache off, advertised 256k, `np=1`). The ship script pins `--max-running-requests 1`.
 
 | check | result |
 |---|---|
-| Coding, `merge_sorted`, natural stop at ~101 tokens, 3 runs each (2026-10-05): temperature 0 | **11.1** tok/s, 5.9 per step |
-| Same, temperature 1, top_p 0.95 | **10.2** tok/s, 5.4 per step |
-| Same, temperature 0.7, top_p 0.95 | **10.6** tok/s, 5.7 per step |
-| Review of a 2,977-token source file, 160 tokens out, temperature 1, top_p 0.95 (2026-10-05) | about **7** tok/s decode, 3.0 per step; 33 s end to end |
+| Coding, `merge_sorted`, natural stop at ~101 tokens, 3 runs each (2026-11-30): temperature 0 | **14.4** tok/s, 5.9 per step |
+| Same, temperature 1, top_p 0.95 | **13.4** tok/s, 5.6 per step |
+| Same, temperature 0.7, top_p 0.95 | **14.1** tok/s, 5.9 per step |
+| Review of a 2,961-token source file, 160 tokens out, temperature 1, top_p 0.95, 3 seeds (2026-11-30) | **8.8** tok/s decode, 2.9 per step; 23.5 s end to end (median) |
+| The six chat prompts of the [GLM-5.3-Flash page](GLM-5.3-Flash.md#measured-performance), up to 512 tokens, temperature 0 (2026-11-30) | **8.8** tok/s over all six: code 12.7, agent step 12.2, refactor 8.9, math 7.8, explain 7.4, German prose 7.1 |
+| Follow-up turn that appends 50 / 300 / 700 tokens to a resident ~3-6k conversation, 3 each (2026-11-30) | first token after **0.87 / 2.1 / 3.1 s** (median) |
 | Sustained padding decode, 20 s, `ignore_eos` | **2.8** tok/s (ITL 322 ms) |
 | Cold prefill scout, server counted 5,286 prompt tokens | TTFT **45.3 s**, **117** tok/s |
 | Warmer one-token prefill, 8,004 tokens, spill already touched | TTFT **14.3 s**, **558** tok/s |
 
-Acceptance depends on the text: code and tool calls accept 4 to 6 tokens per step, free prose (reviews, explanations, reasoning) 2.5 to 3.5, so prose decodes at roughly two thirds of the coding rate. The 2.8 tok/s cell is greedy padding, the case this model loops on. It is a different number from the 11.1 tok/s coding rate and from the ~300 tok/s uncached suffix above. The 117 tok/s scout is the cold first touch; 558 tok/s is the same box after that spill was already warm. Temperature 0 is right for short code and wrong for long prose. Use `temperature=1`, `top_p=0.95` for chat. The ship script leaves `/health` as a liveness probe (no generation), so a load balancer GET does not drop the sticky pin. `/health_generate` on an idle server does generate: the pin is kept, its CSA2 image goes to the session store, and the next turn loads it back and resumes. With the session store off, a `/health_generate` drops the pin.
+Acceptance depends on the text: code and tool calls accept 4 to 6 tokens per step, free prose (reviews, explanations, reasoning) 2.5 to 3.5, so prose decodes at roughly two thirds of the coding rate. The 2.8 tok/s cell is greedy padding, the case this model loops on. It is a different number from the 14.4 tok/s coding rate and from the ~300 tok/s uncached suffix above. The 117 tok/s scout is the cold first touch; 558 tok/s is the same box after that spill was already warm. Temperature 0 is right for short code and wrong for long prose. Use `temperature=1`, `top_p=0.95` for chat. The ship script leaves `/health` as a liveness probe (no generation), so a load balancer GET does not drop the sticky pin. `/health_generate` on an idle server does generate: the pin is kept, its CSA2 image goes to the session store, and the next turn loads it back and resumes. With the session store off, a `/health_generate` drops the pin.
 
 ## Reference recipe
 

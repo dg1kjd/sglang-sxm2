@@ -11,11 +11,8 @@ from sglang.srt.environ import envs
 from sglang.srt.layers.moe.moe_runner.base import (
     MoeQuantInfo,
     MoeRunnerConfig,
-    RunnerInput,
-    RunnerOutput,
     register_fused_func,
 )
-from sglang.srt.layers.moe.utils import MoeRunnerBackend
 from sglang.srt.model_executor.forward_context import (
     get_forward_context,
     has_forward_context,
@@ -60,31 +57,6 @@ def _fused_unpack_packed_topk(packed: torch.Tensor):
             packed, ids, w, numel, BLOCK=BLOCK
         )
     return ids, w
-
-
-@dataclass
-class MarlinRunnerInput(RunnerInput):
-    """Input bundle passed to the Marlin runner core."""
-
-    hidden_states: torch.Tensor
-    topk_weights: torch.Tensor
-    topk_ids: torch.Tensor
-    router_logits: torch.Tensor
-
-    @property
-    def runner_backend(self) -> MoeRunnerBackend:
-        return MoeRunnerBackend.MARLIN
-
-
-@dataclass
-class MarlinRunnerOutput(RunnerOutput):
-    """Output bundle returned from the Marlin runner core."""
-
-    hidden_states: torch.Tensor
-
-    @property
-    def runner_backend(self) -> MoeRunnerBackend:
-        return MoeRunnerBackend.MARLIN
 
 
 @dataclass
@@ -418,11 +390,6 @@ def fused_experts_none_to_marlin(
             f"Unsupported Marlin MoE activation: {runner_config.activation}"
         )
 
-    # Marlin always applies the router weight inside its down GEMM.
-    assert (
-        not runner_config.no_combine or runner_config.no_combine_keep_router_weight
-    ), "Marlin MoE supports no_combine only with no_combine_keep_router_weight"
-
     # Use a per-call workspace so captured graphs cannot alias Marlin's
     # inter-block reduction locks and deadlock during capture.
     workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
@@ -432,18 +399,18 @@ def fused_experts_none_to_marlin(
     # fully validated across shared-expert and overlap paths.
     marlin_inplace = False
     if (
-        quant_info.weight_bits == 4
+        quant_info.weight_bits in (4, 8)
         and quant_info.w13_qzeros is None
         and quant_info.w2_qzeros is None
         and quant_info.w13_scales.dtype == torch.float8_e8m0fnu
         and quant_info.w2_scales.dtype == torch.float8_e8m0fnu
         and hidden_states.dtype == torch.float16
     ):
-        # Hopper sgl-kernel never instantiates FP16+E8M0, so upcast to BF16.
-        # SM70 marlin_v100 *does* run FP16+E8M0; a BF16 upcast on V100 is
-        # wrong (no BF16 tensor cores) and would hide the real kernel path.
+        # MXFP4/MXFP8 (E8M0) Marlin kernels in sgl-kernel use BF16 activations,
+        # so FP16 inputs are upcast here and the result cast back. SM70
+        # marlin_v100 runs FP16+E8M0 MXFP4 directly (V100 has no BF16 tensor cores).
         is_sm70 = torch.cuda.get_device_capability(hidden_states.device)[0] == 7
-        if not is_sm70:
+        if not (is_sm70 and quant_info.weight_bits == 4):
             marlin_hidden_states = hidden_states.to(torch.bfloat16)
             marlin_inplace = False
 
@@ -487,6 +454,7 @@ def fused_experts_none_to_marlin(
         gate_up_input_scale=runner_config.gate_up_input_scale,
         wide_output_scale=runner_config.wide_output_scale,
         no_combine=runner_config.no_combine,
+        no_combine_keep_router_weight=runner_config.no_combine_keep_router_weight,
     ).to(hidden_states.dtype)
 
     return StandardCombineInput(

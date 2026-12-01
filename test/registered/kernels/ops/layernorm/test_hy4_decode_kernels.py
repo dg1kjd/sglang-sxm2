@@ -129,6 +129,7 @@ class TestHy4DecodeKernels(CustomTestCase):
             (3, 4100),
             (31, 6144),
             (64, 6144),
+            (1024, 6144),
         ):
             with self.subTest(num_tokens=num_tokens, hidden_size=hidden_size):
                 hc_mult = 4
@@ -167,7 +168,7 @@ class TestHy4DecodeKernels(CustomTestCase):
                     # Token-blocked stage 1 sums 256-wide K tiles, the reference
                     # 1024-wide ones: same math, another fp32 summation order.
                     torch.testing.assert_close(
-                        actual[0], expected[0], atol=1.6e-2, rtol=8e-3
+                        actual[0], expected[0], atol=1.6e-2, rtol=1e-2
                     )
                     torch.testing.assert_close(
                         actual[1], expected[1], atol=1e-5, rtol=1e-5

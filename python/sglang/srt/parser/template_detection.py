@@ -21,7 +21,7 @@ parser from chat templates and tokenizer vocabularies.
 import logging
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Callable, Dict, Optional, Tuple
 
 import jinja2
@@ -75,6 +75,15 @@ HY4_FLASH_EFFORT_ALIASES = (
     ("low", "high"),
     ("xhigh", "max"),
     ("max", "max"),
+)
+
+# Qwen3.8-Flash-Next knows xhigh / medium / low and raises on any other level;
+# Claude Code sends high or max.
+QWEN38_EFFORT_ALIASES = (
+    ("minimal", "low"),
+    ("high", "xhigh"),
+    ("ultra", "xhigh"),
+    ("max", "xhigh"),
 )
 
 
@@ -251,6 +260,19 @@ REASONING_MODE_RULES = (
         ),
     ),
     DetectionRule(
+        name="qwen38_reasoning_effort",
+        value=ReasoningToggleConfig(
+            toggle_param="enable_thinking",
+            default_enabled=True,
+            effort_aliases=QWEN38_EFFORT_ALIASES,
+        ),
+        predicate=lambda ctx: (
+            ctx.has_text("enable_thinking")
+            and ctx.has_pattern(r"reasoning_effort\s*\|\s*default\(\s*'xhigh'\s*\)")
+            and ctx.has_pattern(r"not\s+in\s+\(\s*'xhigh',\s*'medium',\s*'low'\s*\)")
+        ),
+    ),
+    DetectionRule(
         name="enable_thinking_default_true",
         value=ReasoningToggleConfig(
             toggle_param="enable_thinking", default_enabled=True
@@ -314,6 +336,12 @@ REASONING_MODE_RULES = (
 # ---------------------------------------------------------------------------
 
 
+def _toggle_config(ctx) -> Optional[ReasoningToggleConfig]:
+    """The detected reasoning config without effort aliases, for family checks."""
+    rc = ctx.reasoning_config
+    return replace(rc, effort_aliases=()) if rc is not None else None
+
+
 def _is_apertus2509(ctx):
     return ctx.has_vocab("<|inner_prefix|>")
 
@@ -327,7 +355,7 @@ def _is_kimi(ctx):
 
 
 def _is_interns1(ctx):
-    return ctx.has_text("default_thinking_sys") and ctx.reasoning_config == (
+    return ctx.has_text("default_thinking_sys") and _toggle_config(ctx) == (
         ReasoningToggleConfig(toggle_param="enable_thinking", default_enabled=True)
     )
 
@@ -387,7 +415,7 @@ def _is_glm45(ctx):
             or ctx.has_pattern(r"(?<!<)/think")
         )
         and ctx.has_vocab("<tool_call>")
-        and ctx.reasoning_config
+        and _toggle_config(ctx)
         == ReasoningToggleConfig(toggle_param="enable_thinking", default_enabled=True)
         and (ctx.has_vocab("<|user|>") or ctx.has_vocab("<|endoftext|>"))
     )
@@ -478,7 +506,7 @@ def _is_poolside_v1(ctx):
         )
     )
     return has_poolside_tool_format or (
-        ctx.reasoning_config
+        _toggle_config(ctx)
         == ReasoningToggleConfig(toggle_param="enable_thinking", default_enabled=False)
         and not _is_hunyuan(ctx)
         and (ctx.has_text("<arg_key>") or ctx.has_vocab("<arg_key>"))
@@ -487,7 +515,7 @@ def _is_poolside_v1(ctx):
 
 
 def _is_mimo(ctx):
-    return ctx.reasoning_config == ReasoningToggleConfig(
+    return _toggle_config(ctx) == ReasoningToggleConfig(
         toggle_param="enable_thinking", default_enabled=False
     )
 
@@ -529,7 +557,7 @@ def _is_qwen3_coder(ctx):
 
 
 def _is_qwen3(ctx):
-    return ctx.reasoning_config == ReasoningToggleConfig(
+    return _toggle_config(ctx) == ReasoningToggleConfig(
         toggle_param="enable_thinking", default_enabled=True
     )
 
@@ -545,7 +573,7 @@ def _is_ling3(ctx):
 
 
 def _is_deepseek_v3(ctx):
-    return ctx.reasoning_config == ReasoningToggleConfig(
+    return _toggle_config(ctx) == ReasoningToggleConfig(
         toggle_param="thinking", default_enabled=False
     )
 

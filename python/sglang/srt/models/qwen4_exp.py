@@ -140,6 +140,23 @@ def _ple_table_is_fp8(
     return False
 
 
+def _ple_table_is_nvfp4(config: Qwen4ExpTextConfig) -> bool:
+    """NVFP4 PLE shards (packed E2M1 + E4M3 scale per 16 + one weight_scale_2)."""
+    return config.ple_embedding_dtype == "nvfp4"
+
+
+def _nvfp4_ple_row_fold(weight_scale_dtype: torch.dtype) -> float:
+    """Power of two moved from the NVFP4 weight_scale_2 into the rows.
+
+    An fp16 weight_scale multiplier cannot hold a tiny weight_scale_2 (3.3e-5 in
+    local-inference-lab's QAD checkpoint is subnormal), so rows are divided by 16
+    and the multiplier is 16 times larger. E2M1 code * E4M3 block scale has at
+    most 6 significant bits and lies in [2^-10, 2688], so the divided value is
+    exact in fp16 and bf16.
+    """
+    return 16.0 if weight_scale_dtype == torch.float16 else 1.0
+
+
 @eager_on_graph(True)
 def _breakable_qsa_indexer(layer, hidden_states, positions, output):
     """Writes the top-k into ``output``, the caller's rows of the layer's bridge;
@@ -735,6 +752,7 @@ class Qwen4ExpNGramEmbedding(nn.Module):
                 ngram_embedding,
                 backend=getattr(config, "ple_offload_backend", "pinned"),
                 table_dir=getattr(config, "ple_offload_dir", None),
+                nvfp4=_ple_table_is_nvfp4(config),
             )
         self.ngram_embedding = ngram_embedding
 
@@ -992,11 +1010,70 @@ def _gather_ple_embedding_from_pinned_kernel(
     )
 
 
+@triton.jit
+def _gather_ple_nvfp4_from_pinned_kernel(
+    table_ptr,
+    ids_ptr,
+    output_ptr,
+    embedding_dim,
+    row_bytes,
+    tp_vocab_start,
+    tp_vocab_end,
+    row_scale,
+    emit_fp16: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """One NVFP4 row per program: embedding_dim / 2 bytes of E2M1 codes (low
+    nibble first), then embedding_dim / 16 E4M3 block scales. Emits
+    code * block scale * row_scale; weight_scale_2 is applied by the caller."""
+    row_id = tl.program_id(0)
+    global_idx = tl.load(ids_ptr + row_id)
+    in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
+    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
+    offsets = tl.arange(0, BLOCK_D)
+    mask = offsets < embedding_dim
+    table_ptr = table_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
+    row_ptr = table_ptr + local_idx.to(tl.int64) * row_bytes
+    packed = tl.load(row_ptr + offsets // 2, mask=mask, other=0).to(tl.int32)
+    code = tl.where((offsets % 2) == 1, packed >> 4, packed & 0xF)
+    # Signs are set as bits: Triton lowers -x to 0 - x, which turns -0.0
+    # (code 8, or a zero code under a negative scale) into +0.0.
+    # E2M1, exponent bias 1: e == 0 is 0 or 0.5, else (1 + m / 2) * 2^(e - 1).
+    e = (code >> 1) & 3
+    m = code & 1
+    value_bits = tl.where(e == 0, m * (126 << 23), ((e + 126) << 23) | (m << 22))
+    value_bits = value_bits.to(tl.uint32) | ((code & 8).to(tl.uint32) << 28)
+    value = value_bits.to(tl.float32, bitcast=True)
+    # E4M3FN, exponent bias 7: se == 0 is sm * 2^-9, else (1 + sm / 8) * 2^(se - 7).
+    # 0x7F / 0xFF (NaN) do not occur as block scales and decode as +-480.
+    sb = tl.load(
+        row_ptr + embedding_dim // 2 + offsets // 16, mask=mask, other=0
+    ).to(tl.int32)
+    se = (sb >> 3) & 0xF
+    sm = sb & 7
+    scale_normal = (((se + 120) << 23) | (sm << 20)).to(tl.float32, bitcast=True)
+    scale = tl.where(se == 0, sm.to(tl.float32) * 0.001953125, scale_normal)
+    scale_bits = scale.to(tl.uint32, bitcast=True) | ((sb & 0x80).to(tl.uint32) << 24)
+    scale = scale_bits.to(tl.float32, bitcast=True)
+    # Both products are exact in fp32 and the result is exact in the emitted dtype.
+    out_dtype = tl.float16 if emit_fp16 else tl.bfloat16
+    values = (value * scale * row_scale).to(out_dtype)
+    tl.store(
+        output_ptr + row_id * embedding_dim + offsets,
+        tl.where(in_range, values, 0.0),
+        mask=mask,
+    )
+
+
 class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
     """PLE table read directly from host memory (pinned, or a file-backed mmap).
 
     The table stays in its checkpoint storage dtype (fp8 with a per-tensor
-    weight_scale for fp8 checkpoints, bf16 otherwise); gathers emit bf16.
+    weight_scale for fp8 checkpoints, bf16 otherwise); gathers emit the model
+    dtype. With ``nvfp4`` each row is stored as its NVFP4 bytes, the packed E2M1
+    codes followed by the E4M3 block scales (90 bytes for 160 values, against
+    160 in fp8 and 320 in bf16), and the gather decodes them; weight_scale holds
+    weight_scale_2 times the row fold of ``_nvfp4_ple_row_fold``.
 
     The source weight may be on the meta device; only its metadata is used.
     """
@@ -1026,6 +1103,7 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         *,
         backend: str = "pinned",
         table_dir: Optional[str] = None,
+        nvfp4: bool = False,
     ) -> None:
         nn.Module.__init__(self)
         if not isinstance(embedding.quant_method, UnquantizedEmbeddingMethod):
@@ -1048,9 +1126,22 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self.quant_method = None
 
         source_weight = embedding.weight
+        self.nvfp4 = nvfp4
+        table_shape, table_dtype = source_weight.shape, source_weight.dtype
+        if nvfp4:
+            if self.embedding_dim % 16:
+                raise ValueError(
+                    "NVFP4 PLE rows need a multiple of 16 values, got "
+                    f"{self.embedding_dim}"
+                )
+            table_shape = (
+                source_weight.shape[0],
+                self.embedding_dim // 2 + self.embedding_dim // 16,
+            )
+            table_dtype = torch.uint8
         host_table = allocate_ple_host_table(
-            shape=source_weight.shape,
-            dtype=source_weight.dtype,
+            shape=table_shape,
+            dtype=table_dtype,
             backend=backend,
             table_dir=table_dir,
             # Each TP rank holds a different vocabulary shard of the same shape.
@@ -1091,6 +1182,9 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         del embedding.weight
         self._block_d = triton.next_power_of_2(self.embedding_dim)
         self._emit_dtype = torch.get_default_dtype()
+        self.nvfp4_row_fold = (
+            _nvfp4_ple_row_fold(self.weight_scale.dtype) if nvfp4 else 1.0
+        )
 
     def allocate_output(
         self, shape: Tuple[int, ...], device: torch.device
@@ -1136,6 +1230,20 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
                 self._file_prefetcher.enqueue(
                     flat_ids, vocab_start=vocab_start, vocab_end=vocab_end
                 )
+            if self.nvfp4:
+                _gather_ple_nvfp4_from_pinned_kernel[(flat_ids.numel(),)](
+                    table.data_ptr(),
+                    ids,
+                    output,
+                    embedding_dim=self.embedding_dim,
+                    row_bytes=self.weight.shape[1],
+                    tp_vocab_start=vocab_start,
+                    tp_vocab_end=vocab_end,
+                    row_scale=1.0 / self.nvfp4_row_fold,
+                    emit_fp16=self._emit_dtype == torch.float16,
+                    BLOCK_D=self._block_d,
+                )
+                return output
             _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
                 table.data_ptr(),
                 ids,
@@ -2811,6 +2919,105 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
             return True
 
+        # NVFP4 PLE table (ple_embedding_dtype "nvfp4"): each shard is a packed
+        # E2M1 weight [rows, H/2] plus E4M3 scales per 16 values [rows, H/16], and
+        # the table has one fp32 weight_scale_2, which goes into the table's
+        # weight_scale multiplier applied after the gather. The offloaded table
+        # keeps the NVFP4 bytes and decodes them in its gather; a device table
+        # is 16-bit and gets code * block scale, which is exact there.
+        ple_is_nvfp4 = _ple_table_is_nvfp4(
+            getattr(self.config, "text_config", self.config)
+        )
+        nvfp4_ple_pending: dict = {}
+        e2m1_lut = torch.tensor(
+            [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], dtype=torch.float32
+        )
+
+        def load_nvfp4_ple_part(name: str, loaded_weight: torch.Tensor) -> bool:
+            if not ple_is_nvfp4 or ".ngram_embedding." not in name:
+                return False
+            import re
+
+            mod_prefix = name[: name.index(".ngram_embedding.")]
+            ple_mod = ple_modules.get(mod_prefix)
+            if ple_mod is None:
+                return False
+            emb = ple_mod.ngram_embedding
+            packed_table = isinstance(emb, Qwen4ExpPinnedHostEmbedding) and emb.nvfp4
+            fold = (
+                emb.nvfp4_row_fold
+                if packed_table
+                else _nvfp4_ple_row_fold(emb.weight_scale.dtype)
+            )
+            if name.endswith(".ngram_embedding.weight_scale_2"):
+                scale_2 = float(loaded_weight.float().reshape(-1)[0]) * fold
+                target = emb.weight_scale
+                as_target = float(torch.tensor(scale_2, dtype=target.dtype))
+                if not (abs(as_target - scale_2) <= 1e-3 * abs(scale_2)) or (
+                    target.dtype == torch.float16 and abs(scale_2) < 6.104e-05
+                ):
+                    raise ValueError(
+                        f"NVFP4 PLE weight_scale_2 {scale_2!r} is not representable "
+                        f"in the {target.dtype} weight_scale multiplier"
+                    )
+                target.fill_(scale_2)
+                logger.info(
+                    "NVFP4 PLE: weight_scale_2 %r -> weight_scale (%s)",
+                    scale_2,
+                    target.dtype,
+                )
+                loaded_buffers.add(f"{mod_prefix}.ngram_embedding.weight_scale")
+                return True
+            match = re.search(
+                r"\.ngram_embedding\.shard_(\d+)\.(weight|weight_scale)$", name
+            )
+            if not match:
+                return False
+            if emb.weight.dtype == torch.float8_e4m3fn:
+                raise ValueError("NVFP4 PLE needs an NVFP4 or 16-bit table, not fp8")
+            shard_idx, part = int(match.group(1)), match.group(2)
+            entry = nvfp4_ple_pending.setdefault((mod_prefix, shard_idx), {})
+            entry[part] = loaded_weight
+            if len(entry) < 2:
+                return True
+            del nvfp4_ple_pending[(mod_prefix, shard_idx)]
+            packed, block_scale = entry["weight"], entry["weight_scale"]
+            shard_size = (
+                emb.org_vocab_size + ple_num_sync_shards - 1
+            ) // ple_num_sync_shards
+            shard_start = shard_idx * shard_size
+            rows = packed.shape[0]
+            # Only this rank's rows of the shard are expanded.
+            tp_start = emb.shard_indices.org_vocab_start_index
+            tp_end = emb.shard_indices.org_vocab_end_index
+            lo = max(shard_start, tp_start)
+            hi = min(shard_start + rows, tp_end)
+            if lo < hi and packed_table:
+                p = packed[lo - shard_start : hi - shard_start].view(torch.uint8)
+                s = block_scale[lo - shard_start : hi - shard_start]
+                row = torch.cat([p, s.view(torch.uint8)], dim=1)
+                if row.shape[1] != emb.weight.shape[1]:
+                    raise ValueError(
+                        f"NVFP4 PLE shard {shard_idx}: {p.shape[1]} code bytes + "
+                        f"{s.shape[1]} scales do not fit {emb.weight.shape[1]}-byte rows"
+                    )
+                copy_ple_rows_to_tp_embedding(emb, row, lo, hi)
+            elif lo < hi:
+                p = packed[lo - shard_start : hi - shard_start].to(torch.uint8)
+                s = block_scale[lo - shard_start : hi - shard_start]
+                n, half = p.shape
+                codes = torch.empty((n, half * 2), dtype=torch.uint8)
+                codes[:, 0::2] = p & 0x0F
+                codes[:, 1::2] = p >> 4
+                vals = e2m1_lut[(codes & 0x7).long()]
+                vals = torch.where((codes & 0x8) != 0, -vals, vals)
+                group = vals.shape[1] // s.shape[1]
+                vals = vals.view(n, s.shape[1], group) * s.float().unsqueeze(-1)
+                rows_16 = (vals.view(n, half * 2) / fold).to(emb.weight.dtype)
+                copy_ple_rows_to_tp_embedding(emb, rows_16, lo, hi)
+            loaded_shard_params.add(f"{mod_prefix}.ngram_embedding.weight")
+            return True
+
         params_dict = dict(self.named_parameters(remove_duplicate=False))
         buffers = dict(self.named_buffers())
 
@@ -2855,6 +3062,13 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
             ):
                 continue
 
+            if load_nvfp4_ple_part(name, loaded_weight):
+                continue
+            if name.endswith(".weight_scale") and loaded_weight.dtype == torch.uint8:
+                # ModelOpt MXFP8 ships its UE8M0 block scales as weight_scale;
+                # Fp8LinearMethod keeps them as weight_scale_inv. NVFP4 block
+                # scales are E4M3 and keep their name.
+                name += "_inv"
             if self._load_qwen4_exp_ple_buffer(
                 name, loaded_weight, buffers, loaded_buffers
             ):

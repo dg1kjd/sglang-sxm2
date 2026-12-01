@@ -1,17 +1,16 @@
-"""SM70 dense MXFP8 e4m3+UE8M0 linear (DeepSeek-V4.1-Flash).
+"""SM70 dense MXFP8 e4m3 + UE8M0 g32 linear (DeepSeek-V4.1-Flash, Qwen3.8 MXFP8).
 
-Decode M<=4 is a packed GEMV. Prefill M>4 dequants into a transient fp16
-weight and uses ``F.linear``. marlin_v100 FP8 has no group-32; this is not
-Marlin W8A16.
-
-Engram ``wkv`` layers can stash the fp16 unpack on ``owner._sm70_prefill_fp16_w``
-so a 2048-token chunked prefill does not re-allocate ~300 MiB against a
-fragmented caching allocator.
+M <= 32 runs a tensor-core kernel that reads the packed weight (about 1.03 bytes
+per weight) and is batch invariant: a row of y is bitwise the same at every
+M <= 32 (see the header of ``sm70_dsv41_mxfp8_linear.cuh``). Larger M dequants
+into a transient fp16 weight (one fused kernel on SM70, the same bits as
+``dequant_mxfp8_ue8m0_to_fp16``) and uses ``F.linear``. marlin_v100 FP8 has no
+group-32; this is not Marlin W8A16.
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Optional
+from typing import TYPE_CHECKING, Optional
 
 import torch
 import torch.nn.functional as F
@@ -26,9 +25,45 @@ from sglang.srt.layers.quantization.marlin_utils_fp8 import (
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-_K_MAX_M = 4
 _K_GROUP = 32
+_TILE_M = 8
+_MAX_TILES = 4
+MAX_M = _TILE_M * _MAX_TILES
 _PREFILL_UNPACK_HEADROOM_B = 1024 * 1024 * 1024
+
+# (N, K) -> warps per CTA, tuned on V100 at M = 1, 4 and 12 (Qwen3.8 TP4 and
+# DeepSeek-V4.1 TP8 per-rank shapes). The warp count is part of the summation
+# order, so it must never depend on M.
+_WARPS: dict[tuple[int, int], int] = {
+    (4096, 2560): 2,  # Qwen linear-attention qkvz
+    (24, 2560): 12,  # Qwen linear-attention ba
+    (2560, 1536): 3,  # Qwen linear-attention out, attention o
+    (3584, 2560): 2,  # Qwen attention qkv
+    (640, 2560): 12,  # Qwen indexer
+    (320, 2560): 12,  # Qwen gate_up
+    (2560, 160): 2,  # Qwen down
+    (1792, 5120): 4,  # DSV4.1 wqkv_a
+    (4096, 1280): 2,  # DSV4.1 wq_b, indexer wq_b
+    (5120, 1024): 2,  # DSV4.1 wo_b
+    (576, 5120): 12,  # DSV4.1 shared expert gate_up
+    (5120, 288): 1,  # DSV4.1 shared expert down
+    (25600, 6144): 4,  # DSV4.1 Engram wkv
+    (1280, 5120): 8,  # DSV4.1 draft wq_a
+    (512, 5120): 12,  # DSV4.1 draft wkv
+    (5120, 15360): 4,  # DSV4.1 main_proj
+}
+
+
+def warps_for(n: int, k: int) -> int:
+    """Warps per CTA for an (N, K) weight: the table, else about 1024 warps in
+    total, at least 4 per CTA for long rows, and no warp without a K group."""
+    w = _WARPS.get((n, k))
+    if w is not None:
+        return w
+    groups = k // _K_GROUP
+    ctas = -(-n // _TILE_M)
+    w = max(round(1024 / ctas), 4 if groups >= 160 else 1)
+    return max(1, min(16, w, -(-groups // 4)))
 
 
 @cache_once
@@ -41,7 +76,11 @@ def _module() -> Module:
     return load_jit(
         "sm70_dsv41_mxfp8_linear",
         cuda_files=["sm70_dsv41_mxfp8_linear.cuh"],
-        cuda_wrappers=[("linear", "sm70_dsv41_mxfp8::linear")],
+        cuda_wrappers=[
+            (f"linear{t}", f"sm70_dsv41_mxfp8::linear<{t}>")
+            for t in range(1, _MAX_TILES + 1)
+        ]
+        + [("dequant", "sm70_dsv41_mxfp8::dequant")],
         extra_include_paths=[str(KERNEL_PATH / "csrc")],
         extra_cuda_cflags=["-O3"],
     )
@@ -51,12 +90,15 @@ def sm70_dsv41_mxfp8_gemv_enabled() -> bool:
     return bool(envs.SGLANG_DSV41_MXFP8_W8A16.get())
 
 
-def _pad_m(m: int) -> int:
-    if m <= 1:
-        return 1
-    if m <= 2:
-        return 2
-    return 4
+@cache_once
+def _is_sm70() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 7
+
+
+def _as_bytes(t: torch.Tensor) -> torch.Tensor:
+    if t.dtype in (torch.float8_e4m3fn, torch.float8_e8m0fnu):
+        return t.view(torch.uint8)
+    return t
 
 
 def _dequant_fp16(
@@ -68,9 +110,48 @@ def _dequant_fp16(
         free_b, _ = torch.cuda.mem_get_info()
         if free_b < _PREFILL_UNPACK_HEADROOM_B:
             torch.cuda.empty_cache()
+    if (
+        out_dtype == torch.float16
+        and weight.is_cuda
+        and weight.shape[-1] % _K_GROUP == 0
+        and scales.numel() == weight.numel() // _K_GROUP
+        and scales.dtype in (torch.uint8, torch.float8_e8m0fnu)
+        and _is_sm70()
+    ):
+        n, k = weight.shape
+        out = torch.empty((n, k), dtype=torch.float16, device=weight.device)
+        _module().dequant(
+            out,
+            _as_bytes(weight).contiguous(),
+            _as_bytes(scales).reshape(n, k // _K_GROUP).contiguous(),
+        )
+        return out
     return dequant_mxfp8_ue8m0_to_fp16(
         weight, scales, (1, 32), out_dtype=out_dtype
     )
+
+
+def small_m_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    scales: torch.Tensor,
+    num_warps: Optional[int] = None,
+) -> torch.Tensor:
+    """x [M, K] fp16 contiguous, 1 <= M <= MAX_M; weight [N, K] e4m3 or uint8;
+    scales [N, K/32] UE8M0 bytes. ``num_warps`` overrides the table (tests, tuning)."""
+    m, k = x.shape
+    n = weight.shape[0]
+    y = torch.empty((m, n), dtype=torch.float16, device=x.device)
+    tiles = -(-m // _TILE_M)
+    fn = getattr(_module(), f"linear{tiles}")
+    fn(
+        y,
+        x,
+        _as_bytes(weight).contiguous(),
+        _as_bytes(scales).reshape(n, k // _K_GROUP).contiguous(),
+        warps_for(n, k) if num_warps is None else num_warps,
+    )
+    return y
 
 
 def sm70_dsv41_mxfp8_linear(
@@ -78,7 +159,6 @@ def sm70_dsv41_mxfp8_linear(
     weight: torch.Tensor,
     scales: torch.Tensor,
     bias: Optional[torch.Tensor] = None,
-    owner: Any = None,
 ) -> torch.Tensor:
     """``F.linear``-shaped MXFP8: y = x @ W.dequant.T + bias."""
     if isinstance(x, tuple):
@@ -91,55 +171,29 @@ def sm70_dsv41_mxfp8_linear(
     if m == 0:
         return x.new_empty(out_shape)
 
-    use_gemv = (
+    # The kernel reads x with 16-byte loads; a misaligned view takes the
+    # dequant + F.linear path instead of failing.
+    use_kernel = (
         sm70_dsv41_mxfp8_gemv_enabled()
         and x2.dtype == torch.float16
-        and 1 <= m <= _K_MAX_M
+        and m <= MAX_M
         and k % _K_GROUP == 0
         and int(weight.shape[1]) == k
         and int(scales.numel()) == n * (k // _K_GROUP)
-        and torch.cuda.is_available()
-        and torch.cuda.get_device_capability()[0] == 7
+        and x2.is_cuda
+        and _is_sm70()
     )
-    if use_gemv:
-        mp = _pad_m(m)
-        x_in = x2 if x2.is_contiguous() else x2.contiguous()
-        if mp != m:
-            padded = x_in.new_zeros((mp, k))
-            padded[:m].copy_(x_in)
-            x_in = padded
-        y = torch.empty((mp, n), dtype=torch.float16, device=x_in.device)
-        w_u8 = (
-            weight.view(torch.uint8)
-            if weight.dtype == torch.float8_e4m3fn
-            else weight
-        )
-        s_u8 = (
-            scales.view(torch.uint8)
-            if scales.dtype == torch.float8_e8m0fnu
-            else scales
-        )
-        if not w_u8.is_contiguous():
-            w_u8 = w_u8.contiguous()
-        s_view = s_u8.reshape(n, k // _K_GROUP)
-        if not s_view.is_contiguous():
-            s_view = s_view.contiguous()
-        _module().linear(
-            y,
-            x_in,
-            w_u8,
-            s_view,
-        )
-        y = y[:m]
+    if use_kernel:
+        x2 = x2.contiguous()
+        use_kernel = x2.data_ptr() % 16 == 0
+    if use_kernel:
+        y = small_m_linear(x2, weight, scales)
         if bias is not None:
             y = y + bias.to(dtype=y.dtype)
         return y.view(out_shape)
 
-    fp16_w = getattr(owner, "_sm70_prefill_fp16_w", None) if owner is not None else None
-    if fp16_w is None:
-        fp16_w = _dequant_fp16(weight, scales, x.dtype)
-    # Pad M so T=6 TARGET_VERIFY and T=25 EXTEND share one F.linear tile.
-    # Decode M<=4 stays on GEMV above and is not padded.
+    fp16_w = _dequant_fp16(weight, scales, x.dtype)
+    # Pad M to a multiple of 32 so prefill chunks share F.linear tiles.
     mp = (m + 31) // 32 * 32
     if mp != m:
         x_pad = x2.new_zeros((mp, k))

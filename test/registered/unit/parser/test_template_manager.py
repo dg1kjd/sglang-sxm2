@@ -8,6 +8,7 @@ import msgspec
 
 from sglang.srt.parser.template_detection import (
     HY4_FLASH_EFFORT_ALIASES,
+    QWEN38_EFFORT_ALIASES,
     REASONING_PARSER_RULES,
     TOOL_CALL_PARSER_RULES,
     ReasoningToggleConfig,
@@ -94,6 +95,36 @@ class TestTemplateManagerReasoningDetection(CustomTestCase):
         self.assertEqual(parser, "qwen3")
         self.assertEqual(
             detect_tool_call_parser(template, _DummyTokenizer(vocab), config, force),
+            "qwen3_coder",
+        )
+
+    QWEN38_TEMPLATE = (
+        "{%- if enable_thinking is undefined or enable_thinking is true %}"
+        "{%- set resolved_reasoning_effort = reasoning_effort|default('xhigh') %}"
+        "{%- if resolved_reasoning_effort not in ('xhigh', 'medium', 'low') %}"
+        "{{- raise_exception('Unexpected reasoning effort') }}{%- endif %}"
+        "{%- endif %}<tool_call><function=f><parameter=p>v</parameter></function>"
+        "</tool_call><|im_start|>assistant\n<think>\n"
+    )
+
+    def test_qwen38_effort_template_gets_aliases_and_keeps_parsers(self):
+        # Qwen3.8-Flash-Next raises on high and max, which Claude Code sends.
+        vocab = ["<tool_call>", "<|im_start|>", "<|endoftext|>"]
+        force, config, parser = self._detect(self.QWEN38_TEMPLATE, vocab)
+
+        self.assertEqual(
+            config,
+            ReasoningToggleConfig(
+                toggle_param="enable_thinking",
+                default_enabled=True,
+                effort_aliases=QWEN38_EFFORT_ALIASES,
+            ),
+        )
+        self.assertEqual(parser, "qwen3")
+        self.assertEqual(
+            detect_tool_call_parser(
+                self.QWEN38_TEMPLATE, _DummyTokenizer(vocab), config, force
+            ),
             "qwen3_coder",
         )
 

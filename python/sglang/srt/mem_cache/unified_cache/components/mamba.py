@@ -50,7 +50,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
-from sglang.srt.runtime_context import get_disagg, get_exec
+from sglang.srt.runtime_context import get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -211,8 +211,8 @@ class MambaComponent(TreeComponent):
         # Full KV may extend beyond the latest reusable Mamba state. The branching
         # point is the last Mamba-cache-chunk-aligned position within the Full-KV hit
         # that lies beyond the current Mamba boundary. With HiCache, incremental
-        # persistence of a new branching state is currently write-through only;
-        # write-back eviction may discard the device-only state.
+        # persistence of a new branching state is eager only for write-through;
+        # write-back preserves it when its device slot is evicted.
         branching_seqlen = branching_checkpoint_depth(
             result.full_kv_hit_length, mamba_boundary_len, self.mamba_checkpoint_grid
         )
@@ -639,11 +639,11 @@ class MambaComponent(TreeComponent):
             self.tree_core.enable_hicache
             and self.tree_core.is_write_back
             and cd.host_value is None
-            and not x.backuped
             and x.component_data[BASE_COMPONENT_TYPE].value is not None
         ):
             # Keep the state live until the controller has attempted its host
-            # backup. Session cursors advance after the resumed tombstone.
+            # backup (backuped covers Full KV only). Session cursors advance
+            # after the resumed tombstone.
             return InternalStateBackup(node_id=x.id, num_tokens=1)
         self.tree_core._evict_component_and_detach_lru(
             x,
@@ -962,9 +962,12 @@ class MambaComponent(TreeComponent):
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
         """Below checkpoint level 3 a running request publishes a state only at
-        its branching point or, on a PD prefill worker, once its prompt is complete.
-        A sliding-window tree keeps every chunk: prefill frees window rows only
-        behind a checkpoint the tree takes."""
+        its branching point or once its prompt is complete. The prompt end is
+        where the next turn of a chat or agent loop resumes; the request-end
+        state can lie inside a reply the client does not send back verbatim,
+        and decode overwrites the prompt-end state at its second tracking
+        boundary. A sliding-window tree keeps every chunk: prefill frees window
+        rows only behind a checkpoint the tree takes."""
         if self.checkpoints_level >= 3 or self.cache.is_swa_enabled:
             return False
         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only
@@ -973,10 +976,7 @@ class MambaComponent(TreeComponent):
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
-        return not (
-            get_disagg().disaggregation_mode == "prefill"
-            and token_ids_len >= len(req.origin_input_ids)
-        )
+        return token_ids_len < len(req.origin_input_ids)
 
     def prepare_for_caching_req(
         self,

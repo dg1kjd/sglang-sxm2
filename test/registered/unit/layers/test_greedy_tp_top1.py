@@ -8,21 +8,12 @@ from sglang.srt.layers.logits_processor import (
     _is_strict_greedy_forward_batch,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
 def _strict_batch(**overrides):
-    sampling = SimpleNamespace(
-        is_all_greedy=True,
-        grammars=None,
-        has_custom_logit_processor=False,
-        logit_bias=None,
-        vocab_mask=None,
-        apply_mask_func=None,
-        acc_additive_penalties=None,
-        acc_scaling_penalties=None,
-        penalizer_orchestrator=SimpleNamespace(is_required=False),
-    )
+    sampling = SamplingBatchInfo(vocab_size=8, is_all_greedy=True, device="cpu")
     values = dict(
         is_prefill_only=False,
         forward_mode=ForwardMode.DECODE,
@@ -45,8 +36,20 @@ def test_strict_greedy_shortcut_rejects_full_logits_consumers(monkeypatch):
         _strict_batch(spec_algorithm=SpeculativeAlgorithm.DFLASH)
     )
     penalized = _strict_batch()
-    penalized.sampling_info.penalizer_orchestrator.is_required = True
+    penalized.sampling_info.step_penalties = object()
     assert not _is_strict_greedy_forward_batch(penalized)
+    watermarked = _strict_batch()
+    watermarked.sampling_info.watermark = object()
+    assert not _is_strict_greedy_forward_batch(watermarked)
+    masked = _strict_batch()
+    masked.sampling_info.sampling_mask_batch_indices = torch.tensor([0])
+    assert not _is_strict_greedy_forward_batch(masked)
+    biased = _strict_batch()
+    biased.sampling_info.logit_bias = torch.zeros(1, 8)
+    assert not _is_strict_greedy_forward_batch(biased)
+    constrained = _strict_batch()
+    constrained.sampling_info.grammars = [object()]
+    assert not _is_strict_greedy_forward_batch(constrained)
     sampled = _strict_batch()
     sampled.sampling_info.is_all_greedy = False
     assert not _is_strict_greedy_forward_batch(sampled)
@@ -87,12 +90,8 @@ def test_tp_candidate_exchange_matches_full_vocab_argmax(monkeypatch):
             torch.testing.assert_close(candidates, gathered[rank])
             return torch.cat(gathered, dim=dim)
 
-    monkeypatch.setattr(
-        logits_processor,
-        "get_tensor_model_parallel_world_size",
-        lambda: world_size,
-    )
-    monkeypatch.setattr(logits_processor, "get_tp_group", FakeGroup)
+    parallel = SimpleNamespace(tp_group=FakeGroup(), tp_size=world_size)
+    monkeypatch.setattr(logits_processor, "get_parallel", lambda: parallel)
     head = SimpleNamespace(
         weight=weights[rank],
         shard_indices=SimpleNamespace(

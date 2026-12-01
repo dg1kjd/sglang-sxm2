@@ -583,5 +583,11 @@ POSITIONAL_FIELD_ORDER = (
     "watermark_context_history_size",
     "watermark_skip_first_ngram_calls",
     "speculative_dfly_block_size",
+    "cuda_graph_persistence",
+    "cuda_graph_persistence_config",
+    "shortest_prefill_boundary_halving_chunks",
+    "shortest_prefill_boundary_decay_start_chunks",
+    "shortest_prefill_budget_min_ratio",
+    "shortest_prefill_budget_doubling_chunks",
 )
 # fmt: on

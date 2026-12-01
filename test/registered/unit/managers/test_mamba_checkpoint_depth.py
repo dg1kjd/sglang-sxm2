@@ -45,9 +45,14 @@ def _prepare_extend(
     extend_len: int,
     dcp_enabled: bool = False,
     next_idx: int = 0,
+    prompt_len: int | None = None,
+    level: int = 2,
+    swa: bool = False,
 ) -> tuple[_MambaRadixCacheV2TrackEntry, Req]:
     """Run one extend through the tracker; return its track entry and the request."""
-    server_args = ServerArgs(model_path="dummy", page_size=CHUNK)
+    server_args = ServerArgs(
+        model_path="dummy", page_size=CHUNK, hybrid_cache_checkpoints_level=level
+    )
     # The property would otherwise load the HF config for the dummy model.
     server_args._mamba_cache_chunk_size = CHUNK
     set_global_server_args_for_scheduler(server_args)
@@ -57,7 +62,7 @@ def _prepare_extend(
     req = Req(
         rid="req",
         origin_input_text="",
-        origin_input_ids=array("q", [1] * (prefix_len + extend_len)),
+        origin_input_ids=array("q", [1] * (prompt_len or prefix_len + extend_len)),
         sampling_params=sampling_params,
         vocab_size=128,
     )
@@ -71,7 +76,7 @@ def _prepare_extend(
     batch.model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(mamba_chunk_size=CHUNK)
     )
-    batch.tree_cache = SimpleNamespace(page_size=tree_page)
+    batch.tree_cache = SimpleNamespace(page_size=tree_page, supports_swa=lambda: swa)
     batch.req_to_token_pool = MagicMock()
     batch.req_to_token_pool.get_mamba_ping_pong_other_idx.return_value = 1 - next_idx
 
@@ -133,7 +138,9 @@ class TestMambaCheckpointDepth(unittest.TestCase):
         # Active requests can stop off the absolute grid between prefill chunks.
         # Keep donating their prefix-relative snapshots when DCP is disabled.
         self.assertEqual(
-            _track_seqlen(tree_page=16, prefix_len=4253, extend_len=16384),
+            _track_seqlen(
+                tree_page=16, prefix_len=4253, extend_len=16384, prompt_len=32768
+            ),
             20637,
         )
 
@@ -286,6 +293,7 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
         policy.policy = CacheAwarePolicy.SHORTEST_PREFILL_FIRST
         policy.tree_cache = SimpleNamespace(staged_storage_prefix_end=lambda handle: 0)
         policy.shortest_prefill_aging_factor = 0.0
+        policy.shortest_prefill_load_scaling = None
         adder = self._adder(strict=True)
         prompt, prefix, chunks = 4096, 0, []
         while prefix < prompt:
@@ -337,6 +345,57 @@ class TestChunkedPrefillStaysOnTheChunkGrid(unittest.TestCase):
                 f"no donation at {prefix_len=} {trunc_len=}",
             )
             prefix_len += trunc_len
+
+
+class TestGridAlignedPromptEnd(unittest.TestCase):
+    """The next turn of a chat or agent loop differs from this prompt at its
+    last token: the generation prompt is re-rendered once the reply is in."""
+
+    def test_a_grid_aligned_prompt_end_is_tracked_one_step_early(self):
+        """REGRESSION: tracked at the prompt end itself, the state lay one token
+        past what the next turn shares, and that turn resumed one turn back."""
+        self.assertEqual(
+            _track_seqlen(tree_page=CHUNK, prefix_len=4096, extend_len=640),
+            4672,
+        )
+        # The same extend through DCP's absolute page grid.
+        self.assertEqual(
+            _track_seqlen(
+                tree_page=CHUNK, prefix_len=4096, extend_len=640, dcp_enabled=True
+            ),
+            4672,
+        )
+
+    def test_an_unaligned_prompt_end_keeps_its_boundary(self):
+        self.assertEqual(
+            _track_seqlen(tree_page=CHUNK, prefix_len=4096, extend_len=650),
+            4736,
+        )
+
+    def test_an_extend_before_the_prompt_end_keeps_its_boundary(self):
+        self.assertEqual(
+            _track_seqlen(
+                tree_page=CHUNK, prefix_len=0, extend_len=4096, prompt_len=4736
+            ),
+            4096,
+        )
+
+    def test_an_extend_of_one_grid_step_keeps_its_boundary(self):
+        # One step earlier is the prefix, which the extend cannot add.
+        self.assertEqual(
+            _track_seqlen(tree_page=CHUNK, prefix_len=4096, extend_len=64),
+            4160,
+        )
+
+    def test_level3_and_sliding_window_keep_the_prompt_end(self):
+        for kwargs in ({"level": 3}, {"swa": True}):
+            with self.subTest(**kwargs):
+                self.assertEqual(
+                    _track_seqlen(
+                        tree_page=CHUNK, prefix_len=4096, extend_len=640, **kwargs
+                    ),
+                    4736,
+                )
 
 
 class TestMambaTrackPosition(unittest.TestCase):

@@ -59,7 +59,8 @@ services:
     command: [qwen38, mtp]
     environment:
       <<: *env
-      FLASH_NEXT_MODEL: /models/Qwen3.8-Flash-Next-NVFP4
+      # local-inference-lab's QAD checkpoint; QWEN38_CHECKPOINT picks another directory under MODELS_DIR.
+      FLASH_NEXT_MODEL: /models/${QWEN38_CHECKPOINT:-Qwen3.8-Flash-Next-NVFP4-QAD}
       FLASH_NEXT_GPUS: ${FLASH_NEXT_GPUS:-0,1,2,3}
       # The host KV tier spills to disk; keep it on the cache volume.
       SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR: /root/.cache/hicache_storage

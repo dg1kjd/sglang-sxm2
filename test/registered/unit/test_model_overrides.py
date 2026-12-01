@@ -22,6 +22,7 @@ from sglang.srt.arg_groups import model_override_base as base_module
 from sglang.srt.arg_groups import overrides as overrides_module
 from sglang.srt.arg_groups.arg_utils import A, Arg, resolvable_fields
 from sglang.srt.arg_groups.model_override_base import register_model_override
+from sglang.srt.arg_groups.model_overrides import deepseek_v2 as deepseek_v2_module
 from sglang.srt.arg_groups.model_overrides import gemma4 as gemma4_module
 from sglang.srt.arg_groups.model_overrides import minicpm as minicpm_module
 from sglang.srt.arg_groups.model_overrides import qwen3_5 as qwen3_5_module
@@ -210,6 +211,7 @@ class TestModelOverridableWhitelist(CustomTestCase):
                     "dcp_replicate_q_proj",
                     "enable_cp_tp_group_sharing",
                     "disable_overlap_schedule",
+                    "num_continuous_decode_steps",
                     "disable_radix_cache",
                     "uses_mamba_radix_cache",
                     "decode_state_free_radix_default",
@@ -1056,7 +1058,7 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         with override_platform(is_cuda=True):
             for kwargs, expected in (
                 ({}, True),
-                ({"dtype": "float16"}, False),
+                ({"dtype": "float16"}, True),
                 ({"ple_offload_embedding": False}, False),
                 ({"ple_offload_embedding": False, "cpu_offload_gb": 1}, False),
             ):
@@ -2096,6 +2098,46 @@ class TestGoldenModelOverrides(_IsolatedPublish):
         )
         self.assertTrue(self._resolved(sa, "disable_hybrid_swa_memory"))  # materialized
         self.assertTrue((self._publish(sa), self._leaf("disable_hybrid_swa_memory"))[1])
+
+    def test_exaone_and_olmo2_default_to_fa3_only_on_sm8x_and_sm9x(self):
+        """The fa3 backend is built for SM 8.x and 9.x and refuses any other
+        device at construction, so the default on SM110 / SM120 / SM121 must be
+        triton, as it is on a platform that is not CUDA."""
+        from sglang.srt.arg_groups.model_overrides.exaone import _exaone_overrides
+        from sglang.srt.arg_groups.model_overrides.olmo2 import _olmo2_overrides
+
+        exaone_config = SimpleNamespace(
+            sliding_window_pattern="LLLG", architectures=["Exaone4ForCausalLM"]
+        )
+        args = SimpleNamespace(attention_backend=None)
+        cases = (
+            (True, 80, "fa3"),
+            (True, 89, "fa3"),
+            (True, 90, "fa3"),
+            (True, 100, "trtllm_mha"),
+            (True, 103, "trtllm_mha"),
+            (True, 110, "triton"),
+            (True, 120, "triton"),
+            (True, 121, "triton"),
+            # gfx950 reports capability (9, 5) through torch.cuda.
+            (False, 95, "triton"),
+        )
+        for is_cuda, device_sm, expected in cases:
+            with (
+                self.subTest(is_cuda=is_cuda, device_sm=device_sm),
+                override_platform(
+                    is_cuda=is_cuda,
+                    is_sm100=is_cuda and device_sm // 10 == 10,
+                    device_sm=device_sm,
+                ),
+            ):
+                self.assertEqual(
+                    _exaone_overrides(args, exaone_config),
+                    {"attention_backend": expected},
+                )
+                self.assertEqual(
+                    _olmo2_overrides(args, None), {"attention_backend": expected}
+                )
 
     def test_exaone_without_pattern_declares_nothing(self):
         from sglang.srt.arg_groups.model_overrides.exaone import _exaone_overrides
@@ -5048,6 +5090,42 @@ class TestGlm5NextAgenticMambaPool(CustomTestCase):
                 self.assertEqual(
                     self._declared(**fields), {"mamba_full_memory_ratio": 0.25}
                 )
+
+
+class TestHy4FlashSpeculativeDecoding(CustomTestCase):
+    """Hy4-Flash speculates only with DFly; other algorithms stay rejected."""
+
+    @staticmethod
+    def _cfg(speculative_algorithm):
+        return SimpleNamespace(
+            speculative_algorithm=speculative_algorithm,
+            moe_a2a_backend="none",
+            enable_waterfill=False,
+            enable_hierarchical_cache=False,
+            enable_hisparse=False,
+            enable_two_batch_overlap=False,
+            enable_single_batch_overlap=False,
+            disaggregation_mode="null",
+        )
+
+    def _check(self, speculative_algorithm):
+        with patch.object(
+            deepseek_v2_module, "attn_dp_enabled_of", return_value=False
+        ):
+            deepseek_v2_module._reject_unsupported_hyv4_flash(
+                self._cfg(speculative_algorithm)
+            )
+
+    def test_dfly_and_no_speculation_are_accepted(self):
+        for algorithm in (None, "DFLY"):
+            with self.subTest(algorithm=algorithm):
+                self._check(algorithm)
+
+    def test_other_algorithms_are_rejected(self):
+        for algorithm in ("EAGLE", "NEXTN", "DFLASH", "NGRAM"):
+            with self.subTest(algorithm=algorithm):
+                with self.assertRaisesRegex(ValueError, "speculative decoding"):
+                    self._check(algorithm)
 
 
 if __name__ == "__main__":

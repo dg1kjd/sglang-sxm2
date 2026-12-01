@@ -59,7 +59,7 @@ _is_npu = is_npu()
 UNBALANCED_MODEL_LOADING_TIMEOUT_S = 480  # leave more time for post data processing
 
 
-def reserve_rope_cache_for_long_sequences(model, model_config, logger=None):
+def reserve_rope_cache_for_long_sequences(model, model_config):
     """Pre-expand RoPE cache for long sequences and speculative decoding.
 
     Runs inside `ModelRunner`, past publish, so the three config inputs come
@@ -76,7 +76,6 @@ def reserve_rope_cache_for_long_sequences(model, model_config, logger=None):
     base_ctx = (
         get_model().context_length
         or getattr(model_config, "context_len", None)
-        or getattr(model_config, "max_model_len", None)
         or getattr(model_config.hf_text_config, "max_position_embeddings", None)
         or 2048
     )
@@ -160,7 +159,10 @@ def cast_bf16_parameters_for_sm70(model) -> None:
         return
     converted = 0
     for param in model.parameters():
-        if param.dtype == torch.bfloat16:
+        # Host-resident tables (the pinned PLE table) are read by their own
+        # gather kernels, which convert on the fly; replacing their storage
+        # would drop the pinned buffer the GPU reads from.
+        if param.dtype == torch.bfloat16 and param.device.type == "cuda":
             param.data = param.data.to(torch.float16)
             converted += 1
     if converted:

@@ -111,6 +111,23 @@ def test_tilelang_v100_backend_falls_back_to_triton_off_volta(monkeypatch):
     assert calls and calls[0]["sm_scale"] == 0.5 and calls[0]["is_causal"] is False
 
 
+def test_tilelang_v100_unavailable_warns_and_falls_back_on_volta(monkeypatch):
+    monkeypatch.setattr(vision, "_tilelang_v100_varlen", None)
+    monkeypatch.setattr(vision, "_tilelang_v100_varlen_failed", False)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang.multimodal_gen.runtime.layers.attention.backends.tilelang_fa_v100",
+        None,
+    )
+    monkeypatch.setattr(vision, "get_device_capability", lambda: (7, 0))
+
+    with pytest.warns(UserWarning, match="TileLang V100 vision attention"):
+        backend = vision.VisionTileLangV100Attention(num_heads=2, head_dim=72)
+
+    assert vision._tilelang_v100_varlen_failed
+    assert isinstance(backend.triton_fallback, vision.VisionTritonAttention)
+
+
 @pytest.mark.parametrize("graph_env", ["0", "1"])
 def test_fa4_seqlens_from_vit_cuda_graph_list(monkeypatch, graph_env):
     # ViT CUDA graph runners pass [cu_seqlens, max_seqlen]; tensors must keep
@@ -136,6 +153,115 @@ def test_fa4_seqlens_from_vit_cuda_graph_list(monkeypatch, graph_env):
         assert torch.equal(kwargs["cu_seqlens_q"], cu_seqlens)
         assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 4
     assert calls[0]["cu_seqlens_q"] is cu_seqlens
+
+
+def test_fa3_tensor_seqlens_with_vit_cuda_graph_env(monkeypatch):
+    # A model without a ViT CUDA graph runner passes tensor cu_seqlens; setting
+    # SGLANG_VIT_ENABLE_CUDA_GRAPH for another model must not make FA3 raise.
+    monkeypatch.setenv("SGLANG_VIT_ENABLE_CUDA_GRAPH", "1")
+    monkeypatch.setattr(vision, "_is_cuda", True)
+    calls = []
+
+    def fake_flash_attn_func(q, k, v, **kwargs):
+        calls.append(kwargs)
+        return q
+
+    monkeypatch.setattr(vision, "flash_attn_func", fake_flash_attn_func, raising=False)
+    q = torch.randn(6, 2, 8)
+    cu_seqlens = torch.tensor([0, 4, 6], dtype=torch.int32)
+    backend = vision.VisionFlash3Attention()
+
+    backend(q, q, q, cu_seqlens=[cu_seqlens, 4], bsz=1, seq_len=6)
+    backend(q, q, q, cu_seqlens=cu_seqlens, bsz=1, seq_len=6, max_seqlen=4)
+
+    for kwargs in calls:
+        assert torch.equal(kwargs["cu_seqlens_q"], cu_seqlens)
+        assert kwargs["max_seqlen_q"] == kwargs["max_seqlen_k"] == 4
+    assert calls[0]["cu_seqlens_q"] is cu_seqlens
+
+
+def test_triton_tensor_seqlens_with_vit_cuda_graph_env(monkeypatch):
+    # Same contract for the Triton backend: the list form (with its output
+    # workspace) comes only from a graph runner, tensors take the eager path.
+    monkeypatch.setenv("SGLANG_VIT_ENABLE_CUDA_GRAPH", "1")
+    calls = []
+
+    def fake_context_attention_fwd(
+        q, k, v, o, cu_seqlens, seq_lens, max_seqlen, **kwargs
+    ):
+        calls.append((o, cu_seqlens, seq_lens, max_seqlen))
+
+    monkeypatch.setattr(vision, "context_attention_fwd", fake_context_attention_fwd)
+    q = torch.randn(6, 2, 8)
+    cu_seqlens = torch.tensor([0, 4, 6], dtype=torch.int32)
+    seq_lens = torch.tensor([4, 2], dtype=torch.int32)
+    output_ws = torch.empty_like(q)
+    backend = vision.VisionTritonAttention()
+
+    out = backend(
+        q,
+        q,
+        q,
+        cu_seqlens=[cu_seqlens, seq_lens, 4],
+        bsz=1,
+        seq_len=6,
+        output_ws=output_ws,
+    )
+    backend(
+        q, q, q, cu_seqlens=cu_seqlens, bsz=1, seq_len=6, max_seqlen=4, output_ws=None
+    )
+
+    assert out is output_ws
+    assert calls[0][1] is cu_seqlens
+    for o, cu, lens, max_seqlen in calls:
+        assert o.shape == q.shape
+        assert torch.equal(cu, cu_seqlens)
+        assert torch.equal(lens, seq_lens)
+        assert max_seqlen == 4
+
+
+def test_triton_graph_list_requires_output_workspace(monkeypatch):
+    # VisionAttention forwards output_ws=None when its caller has no workspace;
+    # the graph form must reject that instead of handing None to the kernel.
+    monkeypatch.setenv("SGLANG_VIT_ENABLE_CUDA_GRAPH", "1")
+    monkeypatch.setattr(vision, "context_attention_fwd", lambda *args, **kwargs: None)
+    q = torch.randn(6, 2, 8)
+    cu_seqlens = torch.tensor([0, 4, 6], dtype=torch.int32)
+    seq_lens = torch.tensor([4, 2], dtype=torch.int32)
+    backend = vision.VisionTritonAttention()
+
+    with pytest.raises(RuntimeError, match="output_ws should be prepared"):
+        backend(
+            q,
+            q,
+            q,
+            cu_seqlens=[cu_seqlens, seq_lens, 4],
+            bsz=1,
+            seq_len=6,
+            output_ws=None,
+        )
+
+
+@pytest.mark.parametrize("missing", ["sequence_lengths", "max_seqlen"])
+def test_flashinfer_rejects_seqlen_inputs_forwarded_as_none(monkeypatch, missing):
+    # Same contract for the FlashInfer backend: VisionAttention forwards both
+    # values as None when the encoder did not prepare them.
+    monkeypatch.setattr(vision, "_is_cuda", True)
+    q = torch.randn(6, 2, 8)
+    inputs = dict(sequence_lengths=torch.tensor([4, 2]), max_seqlen=4)
+    inputs[missing] = None
+    backend = vision.VisionFlashInferAttention()
+
+    with pytest.raises(RuntimeError, match=f"{missing} should be prepared"):
+        backend(
+            q,
+            q,
+            q,
+            cu_seqlens=torch.tensor([0, 4, 6], dtype=torch.int32),
+            bsz=1,
+            seq_len=6,
+            **inputs,
+        )
 
 
 def test_explicit_backend_without_published_mm_context(monkeypatch, npu_platform):

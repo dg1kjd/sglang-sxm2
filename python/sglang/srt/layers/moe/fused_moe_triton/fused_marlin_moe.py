@@ -121,6 +121,13 @@ def get_scalar_type(
         )
     ):
         return scalar_types.float4_e2m1f
+    if (
+        not has_zp
+        and num_bits == 8
+        and scales is not None
+        and scales.dtype == torch.float8_e8m0fnu
+    ):
+        return scalar_types.float8_e4m3fn
     if has_zp:
         assert num_bits == 4
         return scalar_types.uint4
@@ -190,6 +197,7 @@ def fused_marlin_moe(
     gate_up_input_scale: float = 1.0,
     wide_output_scale: float = 1.0,
     no_combine: bool = False,
+    no_combine_keep_router_weight: bool = True,
 ) -> torch.Tensor:
     """
     This function computes a Mixture of Experts (MoE) layer using two sets of
@@ -216,6 +224,8 @@ def fused_marlin_moe(
     - num_bits (int): The number of bits in expert weights quantization.
     - no_combine (bool): Return the router-weighted per-(token, expert) outputs,
         ``[num_tokens, topk, hidden]``, instead of their top-k sum.
+    - no_combine_keep_router_weight (bool): With no_combine, False returns the
+        rows without router weights.
 
     Returns:
     - torch.Tensor: The output tensor after applying the MoE layer.
@@ -248,19 +258,25 @@ def fused_marlin_moe(
     if is_nvfp4_marlin:
         assert w1_global_scale.dtype == torch.float32
         assert w2_global_scale.dtype == torch.float32
-    if is_mxfp4_marlin:
-        if hidden_states.dtype == torch.float16:
-            sm_major = torch.cuda.get_device_capability(hidden_states.device)[0]
-            assert sm_major == 7, (
-                "MXFP4 Marlin FP16+E8M0 is the SM70 marlin_v100 path; "
-                f"got SM{sm_major}0 with dtype {hidden_states.dtype}"
-            )
-        else:
-            assert hidden_states.dtype == torch.bfloat16, (
-                "MXFP4 Marlin with E8M0 scales is instantiated for bfloat16 "
-                "on Hopper/Blackwell and float16 on SM70 marlin_v100, "
-                f"got {hidden_states.dtype}"
-            )
+    is_mxfp8_marlin = (
+        num_bits == 8
+        and w1_zeros is None
+        and w2_zeros is None
+        and w1_scale.dtype == torch.float8_e8m0fnu
+        and w2_scale.dtype == torch.float8_e8m0fnu
+    )
+    if is_mxfp4_marlin and hidden_states.dtype == torch.float16:
+        sm_major = torch.cuda.get_device_capability(hidden_states.device)[0]
+        assert sm_major == 7, (
+            "MXFP4 Marlin FP16+E8M0 is the SM70 marlin_v100 path; "
+            f"got SM{sm_major}0 with dtype {hidden_states.dtype}"
+        )
+    elif is_mxfp4_marlin or is_mxfp8_marlin:
+        assert hidden_states.dtype == torch.bfloat16, (
+            "MXFP4/MXFP8 Marlin with E8M0 scales is instantiated for bfloat16 "
+            "activations (and float16 MXFP4 on SM70 marlin_v100), "
+            f"got {hidden_states.dtype}"
+        )
     elif not is_nvfp4_marlin:
         assert hidden_states.dtype == w1_scale.dtype, (
             f"moe_wna16_marlin_gemm assumes hidden_states.dtype ({hidden_states.dtype}) == w1_scale.dtype ({w1_scale.dtype})"
@@ -349,7 +365,7 @@ def fused_marlin_moe(
     use_atomic_add = (
         hidden_states.dtype == torch.half
         or torch.cuda.get_device_capability(hidden_states.device)[0] >= 9
-    ) and (not is_mxfp4_marlin)
+    ) and not (is_mxfp4_marlin or is_mxfp8_marlin)
 
     # SGLang's standard dispatcher has already converted global expert IDs to
     # rank-local IDs and replaced remote routes with -1.  Unlike vLLM, there
@@ -468,7 +484,7 @@ def fused_marlin_moe(
         topk_weights,
         moe_block_size=block_size_m,
         top_k=1,
-        mul_topk_weights=True,
+        mul_topk_weights=not no_combine or no_combine_keep_router_weight,
         zero_inactive_output=True,
         is_ep=is_ep,
         expert_ids_are_sorted=expert_map is None,

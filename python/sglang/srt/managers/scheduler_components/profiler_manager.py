@@ -132,7 +132,7 @@ class SchedulerProfilerManager:
         self.profile_stages = [s.lower() for s in (profile_stages or [])]
 
         if output_dir is None:
-            output_dir = os.getenv("SGLANG_TORCH_PROFILER_DIR", "/tmp")
+            output_dir = envs.SGLANG_TORCH_PROFILER_DIR.get()
         if activities is None:
             activities = ["CPU", "GPU"]
 

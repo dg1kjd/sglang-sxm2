@@ -515,26 +515,13 @@ class TestUnsafeTokenizersFallBack(_EncodeCase):
         self._assert_original_encode(unsafe)
 
     def test_backend_state_that_rewrites_the_ids_falls_back(self):
-        """These three live on the backend, not in the plan, so the helper has
-        to look at them per call.
-
-        The mutation is applied after the wrapper is built (it copies the
-        backend), and each case gets one call: falling back runs
-        `tokenizer.encode`, which clears the backend's truncation and padding.
-        """
-        cases = {
-            "truncation": lambda b: b.enable_truncation(50),
-            "padding": lambda b: b.enable_padding(length=64),
-            "encode_special_tokens": lambda b: setattr(
-                b, "encode_special_tokens", True
-            ),
-        }
-        for name, mutate in cases.items():
-            with self.subTest(name):
-                tokenizer = _tokenizer()
-                mutate(tokenizer._tokenizer)
-                self.assertIsNotNone(ppe._plan_for(tokenizer))
-                self._assert_original_encode(tokenizer, ({},))
+        """encode_special_tokens lives on the backend, not in the plan, so the
+        helper has to look at it per call. The mutation is applied after the
+        wrapper is built (it copies the backend)."""
+        tokenizer = _tokenizer()
+        tokenizer._tokenizer.encode_special_tokens = True
+        self.assertIsNotNone(ppe._plan_for(tokenizer))
+        self._assert_original_encode(tokenizer, ({},))
 
 
 class TestGatesAndArgumentAllowlist(_EncodeCase):
@@ -583,6 +570,27 @@ class TestGatesAndArgumentAllowlist(_EncodeCase):
         self._assert_original(
             self.text, {"add_special_tokens": False, "truncation": False}
         )
+
+    def test_padding_and_truncation_left_on_the_backend_are_cleared(self):
+        """A padded or truncated call on the shared tokenizer (a multimodal
+        processor's padding=True) leaves that state on the backend.
+        `tokenizer.encode` clears it before encoding; the chunked path does
+        the same instead of falling back."""
+        expected = self.tokenizer.encode(self.text)
+        for name, mutate in {
+            "truncation": lambda b: b.enable_truncation(50),
+            "padding": lambda b: b.enable_padding(length=64),
+        }.items():
+            with self.subTest(name):
+                mutate(self.tokenizer._tokenizer)
+                with unittest.mock.patch.object(
+                    ppe, "split_prompt", wraps=ppe.split_prompt
+                ) as split:
+                    ids = ppe.parallel_prompt_encode(self.tokenizer, self.text, {})
+                self.assertEqual(split.call_count, 1)
+                self.assertEqual(ids, expected)
+                self.assertIsNone(self.tokenizer._tokenizer.padding)
+                self.assertIsNone(self.tokenizer._tokenizer.truncation)
 
     def test_a_process_with_serial_encode_batch_stays_on_the_original_encode(self):
         ppe._parallel_ok = False
@@ -714,21 +722,36 @@ class TestPromptSegments(_EncodeCase):
                 {"truncation": False},
             ),
         }
-        for name, mutate in {
-            "truncation": lambda b: b.enable_truncation(50),
-            "padding": lambda b: b.enable_padding(length=64),
-            "encode_special_tokens": lambda b: setattr(
-                b, "encode_special_tokens", True
-            ),
-        }.items():
-            tokenizer = _tokenizer()
-            mutate(tokenizer._tokenizer)
-            cases[name] = (tokenizer, {})
+        tokenizer = _tokenizer()
+        tokenizer._tokenizer.encode_special_tokens = True
+        cases["encode_special_tokens"] = (tokenizer, {})
         for name, (tokenizer, encode_kwargs) in cases.items():
             with self.subTest(name):
                 self._assert_falls_back(tokenizer, segments, encode_kwargs)
         with envs.SGLANG_PARALLEL_PROMPT_ENCODE.override(False):
             self._assert_falls_back(self.tokenizer, segments, {})
+
+    def test_padding_left_on_the_tokenizer_keeps_the_cache(self):
+        """A multimodal processor pads through the shared tokenizer before a
+        chat request; the long message is still encoded once and cached."""
+        long_message = "hello world " * 2_000
+        expected = self.tokenizer.encode("".join(["<|user|>", long_message]))
+        with unittest.mock.patch.object(
+            ppe._SegmentEncoder,
+            "_encode",
+            autospec=True,
+            side_effect=ppe._SegmentEncoder._encode,
+        ) as encode:
+            for turn in range(2):
+                self.tokenizer._tokenizer.enable_padding(length=64)
+                self.tokenizer._tokenizer.enable_truncation(50)
+                segments = ["<|user|>", long_message, "<|assistant|>", f"turn {turn}"]
+                ids = ppe.encode_prompt_segments(self.tokenizer, segments)
+                self.assertEqual(ids[: len(expected)], expected)
+        self.assertEqual(
+            [call.args[1] for call in encode.call_args_list],
+            [[long_message, "turn 0"], ["turn 1"]],
+        )
 
     def test_the_cache_keeps_to_its_token_budget(self):
         with (

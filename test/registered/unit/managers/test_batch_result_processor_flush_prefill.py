@@ -114,7 +114,7 @@ def _result(batch):
     )
 
 
-def _run(cls, *, hisparse=False):
+def _run(cls, *, hisparse=False, auxiliary=False):
     """One prefill result through ``cls``; returns the log of KV calls, free group
     and send."""
     log = []
@@ -144,6 +144,11 @@ def _run(cls, *, hisparse=False):
     )
     batch = _batch()
     result = _result(batch)
+    if auxiliary:
+        result.auxiliary_host_output = Mock()
+        result.auxiliary_host_output.consume.side_effect = lambda *_: log.append(
+            "consume"
+        )
     memory = SimpleNamespace(enable_hisparse=hisparse)
     with (
         published_topology(),
@@ -171,6 +176,15 @@ class TestFlushPrefill(CustomTestCase):
     def test_kv_calls_run_before_the_send(self):
         log = _run(SchedulerBatchResultProcessor)
         self.assertEqual(log, ["free_group_begin", *KV_CALLS, "free_group_end", SEND])
+
+    def test_auxiliary_output_can_defer_released_requests_before_send(self):
+        for processor in (SchedulerBatchResultProcessor, _StreamFirst):
+            with self.subTest(processor=processor):
+                log = _run(processor, auxiliary=True)
+                self.assertLess(
+                    log.index(("release", "r0", True)), log.index("consume")
+                )
+                self.assertLess(log.index("consume"), log.index(SEND))
 
     def test_override_sends_before_the_kv_calls(self):
         log = _run(_StreamFirst)
@@ -371,15 +385,15 @@ class TestCheckpointStateSlots(CustomTestCase):
         )
         self.assertEqual(sum(value is not None for _, _, value in tree), 1)
 
-    def test_deferred_checkpoints_lease_no_state_slot(self):
-        """Below checkpoint level 3 a running request away from a branching
-        point publishes no state, so its checkpoint takes no slot and the batch
-        leases none, as with one take per request."""
+    def test_level2_complete_prompts_lease_their_state_slots(self):
+        """Below checkpoint level 3 a request whose prompt is complete still
+        publishes its prompt-end state, where the next turn resumes, so the
+        batch leases a slot for each, as with one take per request."""
         takes, tree, available = _checkpoint_batch(lease=True, level=2)
-        self.assertEqual(takes, [])
-        self.assertEqual(
-            (takes, tree, available), _checkpoint_batch(lease=False, level=2)
-        )
+        self.assertEqual(takes, [(2,)])
+        per_request = _checkpoint_batch(lease=False, level=2)
+        self.assertEqual(per_request[0], [(1,)] * 2)
+        self.assertEqual((tree, available), per_request[1:])
 
     def test_a_mixed_batch_counts_only_tree_checkpoints(self):
         """A streaming turn after the first checkpoints into its session, not

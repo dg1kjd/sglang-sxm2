@@ -458,6 +458,30 @@ class TestHiCacheHostRegister(unittest.TestCase):
             [base + 2 * gib, base + gib, base],
         )
 
+    def test_explicit_nbytes_with_granularity_registers_whole_span(self):
+        """A caller-sized span (the 1 GiB hugepage host pools) registers in
+        granularity-aligned chunks up to nbytes instead of raising."""
+        gib = 1024**3
+        base = 0x40000000
+        buffer = _FakeBuffer(base, gib + 4096)
+        cudart = _FakeCudart()
+
+        with (
+            mock.patch.object(
+                envs.SGLANG_HICACHE_HOST_REGISTER_CHUNK_GB,
+                "get",
+                return_value=1,
+            ),
+            mock.patch.object(torch.cuda, "cudart", return_value=cudart),
+        ):
+            _cuda_host_register(
+                buffer, registration_granularity_bytes=4096, flags=2, nbytes=2 * gib
+            )
+
+        self.assertEqual(
+            cudart.registrations, [(base, gib, 2), (base + gib, gib, 2)]
+        )
+
     def test_registration_failure_rolls_back_prior_chunks(self):
         gib = 1024**3
         base = 0x10000000
