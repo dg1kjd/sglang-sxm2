@@ -5,14 +5,26 @@ This tree serves it on Volta: four V100 32 GB GPUs, fp16 compute (Volta has
 no bf16), and the TileLang attention backend. Build the stack first.
 [INSTALL.md](INSTALL.md) is the toolchain; this page is the video server.
 
-The checkpoint is [`MiniMaxAI/MiniMax-H3`](https://huggingface.co/MiniMaxAI/MiniMax-H3).
-It is split into weight partitions. One server process loads one partition.
+The checkpoint is [`MiniMaxAI/MiniMax-H3`](https://huggingface.co/MiniMaxAI/MiniMax-H3),
+revision `42ed227e`. It is split into weight partitions. One server process
+loads one partition. The two this server uses take 196 GiB; the whole
+repository is more than twice that. Ref2VA shares its text encoder, VAEs,
+tokenizer and processor with FL2VA (the same files), so link them instead of
+downloading them twice:
 
 ```bash
-pip install -U "huggingface_hub[cli]"
-hf download MiniMaxAI/MiniMax-H3 --local-dir ~/models/MiniMax-H3
+# `hf` comes with the venv (huggingface_hub is in requirements.txt).
+hf download MiniMaxAI/MiniMax-H3 \
+  --revision 42ed227ee7df40d41602854ae760620d6eb651fe \
+  --include "FL2VA/*" --include "Ref2VA/model_index.json" --include "Ref2VA/transformer/*" \
+  --local-dir ~/models/MiniMax-H3
+for d in audio_vae processor text_encoder tokenizer video_vae; do
+  ln -s ../FL2VA/$d ~/models/MiniMax-H3/Ref2VA/$d
+done
 export H3_MODEL=~/models/MiniMax-H3
 ```
+
+Or set `SGLANG_V100_FETCH_WEIGHTS=1` when you start the serve script: it downloads this revision into the model directory if that does not exist yet, and checks every file's size and safetensors header before the first load.
 
 | `--model-variant` | Directory | Tasks |
 |---|---|---|
@@ -37,7 +49,7 @@ export TORCH_CUDA_ARCH_LIST=7.0
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 sglang serve \
-  --model-path MiniMaxAI/MiniMax-H3 \
+  --model-path "$H3_MODEL" \
   --model-variant fl2va \
   --num-gpus 4 \
   --tp-size 4 \
@@ -57,8 +69,8 @@ sglang serve \
 ```
 
 `scripts/serve_minimax_h3_v100.sh` is that `fl2va` command. Pass `ref2va`
-for reference tasks. Override `H3_MODEL`, `H3_GPUS`, `H3_PORT`, and
-`SGLANG_V100_VENV`. A local checkout must contain `FL2VA/`. Reference tasks
+for reference tasks. Override `H3_MODEL`, `H3_GPUS`, `H3_PORT`, `H3_HOST`
+(default `SGLANG_V100_HOST`, else `0.0.0.0`) and `SGLANG_V100_VENV`. A local checkout must contain `FL2VA/`. Reference tasks
 need `Ref2VA/` and a second start of the same script:
 
 ```bash
@@ -91,7 +103,7 @@ until `status` is `completed` or `failed`. Download
 `GET /v1/videos/{id}/content`. The file is an MP4: H.264 video, AAC audio,
 `yuv420p`.
 
-`model` is the same string you passed to `--model-path`.
+The server copies `model` into the job and does not check it.
 
 A plain sentence is a valid prompt. The checkpoint was trained on three
 labeled fields, and keyframe tasks also want an alignment line in front of
@@ -233,6 +245,9 @@ curl -sS -X POST http://127.0.0.1:30010/v1/videos \
 ```
 
 ### Poll and save
+
+`video_id` is the `id` field of the `POST` response, for example
+`video_id=$(curl -sS -X POST ... | jq -r .id)` with the request above.
 
 ```bash
 while true; do

@@ -7,6 +7,7 @@
 #
 # Env overrides:
 #   SENSENOVA_MODEL=/path/to/SenseNova-Loop-9B   (required)
+#   SGLANG_V100_FETCH_WEIGHTS=0                  (1: download the tested revision if SENSENOVA_MODEL does not exist)
 #   SGLANG_V100_VENV=/path/to/venv               (default: $HOME/sglang-v100-venv)
 #   SENSENOVA_DP=1                               (copies of the model behind one port, 4 GPUs each.
 #                                                 auto: one copy per 4 GPUs found. Each copy keeps its
@@ -27,6 +28,10 @@ VENV="${SGLANG_V100_VENV:-$HOME/sglang-v100-venv}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${SENSENOVA_MODEL:-}"
 [[ -n "$MODEL" ]] || { echo "set SENSENOVA_MODEL to the SenseNova-Loop-9B checkout" >&2; exit 1; }
+# SGLANG_V100_FETCH_WEIGHTS=1: download the tested checkpoint (scripts/v100_weights.json) when SENSENOVA_MODEL does not exist.
+if [[ ! -e "$MODEL" && "${SGLANG_V100_FETCH_WEIGHTS:-0}" == 1 ]]; then
+  "$VENV/bin/python" -I "$REPO/scripts/fetch_weights_v100.py" sensenova "$MODEL"
+fi
 [[ -f "$MODEL/config.json" ]] || { echo "no config.json at $MODEL" >&2; exit 1; }
 
 DP="${SENSENOVA_DP:-1}"

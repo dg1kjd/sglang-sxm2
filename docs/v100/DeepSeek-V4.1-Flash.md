@@ -2,7 +2,7 @@
 
 The most capable model this engine serves, for reasoning and world knowledge. As far as we know, no other engine runs it on V100s for local agentic coding. It is slow; it runs.
 
-Official `deepseek-ai/DeepSeek-V4.1-Flash` on 8× V100-SXM2-32GB. This build has carried a multi-hour Claude Code session on a single conversation. Continuations that match a recorded chunk or request stop are not re-prefilled (a few dozen new tokens reach the first token in about 1 s). A suffix of several thousand tokens that was never computed runs at about 300 tok/s: each rank holds 30 of its 48 experts on the GPU, and prefill copies the spilled experts a chunk uses from host memory over PCIe, which is most of the prefill time. Expect 9 to 17 minutes from launch to ready (three launches on 2026-10-05: 2× Xeon Gold 6130, 352 GB RAM, checkpoint on a PCIe NVMe SSD; the spread was the SSD's read speed). Set up host memory before the first launch ([below](#host-memory)).
+Official `deepseek-ai/DeepSeek-V4.1-Flash` on 8× V100-SXM2-32GB. This build has carried a multi-hour Claude Code session on a single conversation. Continuations that match a recorded chunk or request stop are not re-prefilled (a few dozen new tokens reach the first token in about 1 s). A suffix of several thousand tokens that was never computed runs at about 300 tok/s: each rank holds 30 of its 48 experts on the GPU, and prefill copies the spilled experts a chunk uses from host memory over PCIe, which is most of the prefill time. Expect about 7 to 11 minutes from launch to ready (four launches on 2026-11-30 and 12-01: 2× Xeon Gold 6130, 352 GB RAM, checkpoint on a PCIe NVMe SSD), and longer when the SSD slows down during the long read (17 minutes once, 2026-10-05). Set up host memory before the first launch ([below](#host-memory)).
 
 ## Get the model
 
@@ -11,18 +11,21 @@ Use the official DeepSeek mixed-quant checkpoint. Dense weights are block FP8 (`
 Weights: https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash
 
 ```bash
-pip install -U "huggingface_hub[cli]"
+# `hf` comes with the venv (huggingface_hub is in requirements.txt).
 hf download deepseek-ai/DeepSeek-V4.1-Flash \
+  --revision dba1be0a40aa45a94ad051997016db3960a90277 \
   --local-dir ~/models/DeepSeek-V4.1-Flash
 
 export MODEL_PATH=~/models/DeepSeek-V4.1-Flash
 ```
 
-~476 GB (48 shards). The export is multimodal. The vision tower is one fp32 copy on rank 0; each GEMM streams through that GPU as fp16 and is dropped. The model is MIT-licensed.
+Or set `SGLANG_V100_FETCH_WEIGHTS=1` when you start the serve script: it downloads this revision into `MODEL_PATH` if that does not exist yet, checks every file's size and safetensors header, and stops. Drop the page cache before the first start ([below](#host-memory)).
+
+475 GiB (48 shards). Later revisions of the repository change only the reference code and add a chat template; the weights are the same, and this server encodes prompts with its own port of DeepSeek's encoder. The export is multimodal. The vision tower is one fp32 copy on rank 0; each GEMM streams through that GPU as fp16 and is dropped. The model is MIT-licensed.
 
 | | |
 |---|---|
-| checkpoint | https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash |
+| checkpoint | https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash , revision `dba1be0a` |
 | quantisation | native mixed: MXFP8 dense (e4m3 + UE8M0, 32×32) + MXFP4 routed experts |
 | do not use | https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash , https://huggingface.co/deepseek-ai/DeepSeek-V4-Flash-0731 , https://huggingface.co/nvidia/DeepSeek-V4-Flash-nvfp4-DSpark (V4-Flash NVFP4, not V4.1) |
 
@@ -30,13 +33,15 @@ export MODEL_PATH=~/models/DeepSeek-V4.1-Flash
 
 Two large host-side pieces, both on the NUMA node(s) next to the GPUs. Find that node in the `NUMA Affinity` column of `nvidia-smi topo -m`.
 
-- **Engram tables, ~189 GiB**, mapped from a boot-reserved 1 GiB hugetlb pool on the GPU-local node. The launch fails loudly if the pool is short instead of falling back to 4 KiB pages. On the measured box all eight GPUs sit on node 1, reserved on the kernel command line:
+- **Engram tables, ~189 GiB**, mapped from a boot-reserved 1 GiB hugetlb pool on the GPU-local node. Each GPU holds its own share of both Engram layers, 16 shards of 11.8 GiB, and each shard rounds up to 12 pages, so reserve **192 pages**. The launch fails loudly if the pool is short instead of falling back to 4 KiB pages. With all eight GPUs on node 1, on the kernel command line:
 
   ```
-  default_hugepagesz=1G hugepagesz=1G hugepages=1:190
+  default_hugepagesz=1G hugepagesz=1G hugepages=1:192
   ```
 
-  `hugepages=<node>:<count>` reserves on one node. The server finds the GPUs' node at startup; `SGLANG_DSV41_ENGRAM_NUMA_NODE=<node>` overrides it.
+  `hugepages=<node>:<count>` reserves on one node. The server finds the GPUs' node at startup; `SGLANG_DSV41_ENGRAM_NUMA_NODE=<node>` overrides it. With only 190 pages on that node, the last shard cannot be mapped there (checked 2026-12-01). The measured box reserves 190 on node 1 and 2 on node 0, and the engine starts with that.
+
+  When the GPUs' node has less RAM than the two tables together (under about 189 GiB, e.g. a two-socket host with 192 GB per socket), the server keeps the first Engram layer on the GPUs' node and puts the second on the other node (`SGLANG_DSV41_ENGRAM_NUMA_SPLIT=1`, set by the serve script). Then reserve 96 pages on each node, `hugepages=0:96,1:96`. With GPUs on both sockets, the first visible GPU's node counts. This follows the server's placement code; it has not been run on such a host.
 - **Pinned expert spill, 13 GiB per GPU** (~104 GiB), on transparent huge pages, not from the hugetlb pool. It is striped layer by layer over the GPU-local node first, then the other nodes (both sockets on a two-socket host, one node on a single-socket host). `SGLANG_DSV41_EXPERT_SPILL_NUMA_NODES=1,0` sets the list by hand.
 
 Before each launch:
@@ -46,7 +51,7 @@ Before each launch:
 
 ## Measured performance
 
-Rows dated 2026-11-30 and 2026-10-05 are streamed chat requests on `scripts/serve_dsv41_v100.sh` as committed, with the expert cold set. The 2026-11-30 rows include the SM70 MXFP8 tensor-core kernel for the dense layers. "Per step" is decoded tokens per verify step, at most 6 with DSpark's 5 draft tokens. Undated rows are 2026-09-24, `llm-decode-bench` 0.6.2, temperature 0. All use the 8-card recipe (DSpark on, sticky last-seq, radix cache off, advertised 256k, `np=1`). The ship script pins `--max-running-requests 1`.
+Rows dated 2026-11-30 and 2026-10-05 are streamed chat requests on `scripts/serve_dsv41_v100.sh` as committed, with the expert cold set. The 2026-11-30 rows include the SM70 MXFP8 tensor-core kernel for the dense layers. "Per step" is decoded tokens per verify step, at most 6 with DSpark's 5 draft tokens. Undated rows are 2026-09-24, `llm-decode-bench` 0.6.2, temperature 0. All use the 8-card recipe (DSpark on, sticky last-seq, radix cache off, context 262,144, `np=1`). The ship script pins `--max-running-requests 1`.
 
 | check | result |
 |---|---|
@@ -77,12 +82,24 @@ bash scripts/serve_dsv41_v100.sh
 Expanded (what the script actually runs when DSpark is on). Spill and sticky are set by the env block, not implied by the CLI flags; Engram placement is `--engram-config`.
 
 ```bash
+export CUDA_DEVICE_ORDER=PCI_BUS_ID
+export TORCH_CUDA_ARCH_LIST=7.0
+export FLASHINFER_DISABLE_VERSION_CHECK=1
+export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
+export SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0
+export SGLANG_DSV41_ENGRAM_NUMA_SPLIT=1
+export SGLANG_NUMA_BIND_V2=0
+export SGLANG_OPT_FP8_WO_A_GEMM=0
+export SGLANG_DSV41_DSPARK=1
+export SGLANG_DSPARK_OPT_MARKOV_W2_BF16=0
 export SGLANG_DSV41_EXPERT_SPILL_APPLY=1
 export SGLANG_DSV41_EXPERT_SPILL_GB=13
 export SGLANG_DSV41_SPILL_LANDING=36
 export SGLANG_DSV41_PREFILL_LANDING=1
 export SGLANG_DSV41_EXPERT_SPILL_COLD_SET=scripts/dsv41_flash_cold_set_ep8.json
 export SGLANG_DSV41_STICKY_LAST_SEQ=1
+export SGLANG_DSV41_CSA2_SESSION_DIR=~/.cache/sglang/csa2-sessions
+export SGLANG_DSV41_CSA2_SESSION_KEEP=4
 export NCCL_ALGO=allreduce:tree
 export NCCL_BUFFSIZE=2097152
 export NCCL_MIN_NCHANNELS=1
@@ -122,7 +139,7 @@ python -m sglang.launch_server \
 |---|---|---|
 | DSpark | on (`γ=5` from the checkpoint) | Best measured TG on this box. `SGLANG_DSV41_DSPARK=0` is greedy Tree |
 | sticky last-seq | on | One resident conversation. Exact continuation, or a shorter prefix saved at a chunk or request stop. Anything else drops the pin and prefills from 0, unless it continues a stored conversation (next row). Radix stays off (a radix hit desyncs CSA2 pending state) |
-| conversation store | on, last 4 kept | When a request starts a different conversation, the resident one's sparse-attention state is written to disk (`SGLANG_DSV41_CSA2_SESSION_DIR`, `SGLANG_DSV41_CSA2_SESSION_KEEP`). A later request that continues a stored conversation from a recorded stop loads it back instead of prefilling from 0. Switching away and back, a 300-token continuation of a 3k-token conversation reached its first token in 3.1 s, against 9.5 s to prefill the 3k tokens cold (2026-10-07) |
+| conversation store | on, last 4 kept | When a request starts a different conversation, the resident one's sparse-attention state is written to disk (`SGLANG_DSV41_CSA2_SESSION_DIR`, default `~/.cache/sglang/csa2-sessions`, empty turns the store off; `SGLANG_DSV41_CSA2_SESSION_KEEP`). A later request that continues a stored conversation from a recorded stop loads it back instead of prefilling from 0. Switching away and back, a 300-token continuation of a 3k-token conversation reached its first token in 3.1 s, against 9.5 s to prefill the 3k tokens cold (2026-10-07) |
 | context / max tokens | 262144 | Advertised window. 8k, 32k and 250k prefills are smoked (250k takes about 17 minutes); 512k has not left ~300 MiB for the Engram MXFP8 unpack |
 | `--mem-fraction-static` | 0.871 | 0.99 OOMs the Engram unpack on T=6 verify capture. 0.88 OOMed the same 300 MiB unpack on a 461-token sticky prefill (TP7 had 284 MiB). 0.86 raises: no KV pool after draft weights. 0.87 leaves the pool 512 tokens short of 262,144 since the 0.10 GB image-cache reservation; the pool is capped at the context, so 0.871 adds only ~1 MB of KV |
 | expert spill | 13 GiB/rank (landing 36) | Spill 12 left 8k ~8 MiB short of that unpack |

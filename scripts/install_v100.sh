@@ -38,10 +38,10 @@ else
   SUDO=(sudo)
 fi
 
-log "Installing host compiler and CUDA 12.8 prerequisites"
+log "Installing host compilers and build tools"
 "${SUDO[@]}" apt-get update
 "${SUDO[@]}" apt-get install -y \
-  build-essential ca-certificates cmake curl git g++-12 g++-14 libnuma-dev \
+  build-essential ca-certificates cmake curl ffmpeg git g++-12 g++-14 jq libnuma-dev \
   libssl-dev ninja-build pkg-config wget
 
 # SGLang's Rust extensions use edition 2024 (rustc 1.85+); distro cargo is often
@@ -57,37 +57,69 @@ if [[ -z "$rust_minor" ]] || (( rust_minor < 85 )); then
   . "$HOME/.cargo/env"
 fi
 
-if [[ ! -x /usr/local/cuda-12.8/bin/nvcc ]]; then
+# CUDA 12.8 or 12.9 (CUDA 13 has no Volta). Use one that is installed already;
+# otherwise install 12.8 from NVIDIA's apt repository for this Ubuntu release.
+cuda_release() {
+  [[ -x "$1/bin/nvcc" ]] || return 0
+  "$1/bin/nvcc" --version 2>/dev/null | sed -n 's/.*release \([0-9]*\.[0-9]*\).*/\1/p' || true
+}
+FOUND_CUDA=""
+for dir in ${CUDA_HOME:-} /usr/local/cuda-12.9 /usr/local/cuda-12.8 /usr/local/cuda; do
+  case "$(cuda_release "$dir")" in
+    12.8|12.9) FOUND_CUDA="$dir"; break ;;
+  esac
+done
+if [[ -z "$FOUND_CUDA" ]]; then
   # shellcheck disable=SC1091
   . /etc/os-release
   CUDA_REPO="ubuntu${VERSION_ID//./}"
+  NO_CUDA12="Install CUDA 12.8 or 12.9 yourself (NVIDIA's runfile, toolkit only), then rerun."
+  log "Installing CUDA 12.8 from NVIDIA's $CUDA_REPO repository"
   wget -q \
     "https://developer.download.nvidia.com/compute/cuda/repos/${CUDA_REPO}/x86_64/cuda-keyring_1.1-1_all.deb" \
-    -O /tmp/cuda-keyring.deb
+    -O /tmp/cuda-keyring.deb \
+    || die "NVIDIA has no CUDA repository for ${PRETTY_NAME:-this OS}. $NO_CUDA12"
   "${SUDO[@]}" dpkg -i /tmp/cuda-keyring.deb
   "${SUDO[@]}" apt-get update
+  apt-cache show cuda-toolkit-12-8 >/dev/null 2>&1 \
+    || die "NVIDIA's $CUDA_REPO repository has no CUDA 12.8, only CUDA 13. $NO_CUDA12"
   "${SUDO[@]}" apt-get install -y cuda-toolkit-12-8
+  FOUND_CUDA=/usr/local/cuda-12.8
 fi
+log "CUDA $(cuda_release "$FOUND_CUDA") in $FOUND_CUDA"
+# The serve scripts take CUDA_HOME, else /usr/local/cuda. When that is not a
+# CUDA 12.8 or 12.9, they need CUDA_HOME set to this one (said at the end).
+SERVE_CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+SERVE_CUDA_NOTE=""
+case "$(cuda_release "$SERVE_CUDA_HOME")" in
+  12.8|12.9) ;;
+  *) SERVE_CUDA_NOTE="The serve scripts use CUDA_HOME, else /usr/local/cuda; $SERVE_CUDA_HOME is not CUDA 12.8 or 12.9 here. Before running them: export CUDA_HOME=$FOUND_CUDA"
+     SERVE_CUDA_HOME="$FOUND_CUDA" ;;
+esac
 
-if ! command -v conda >/dev/null 2>&1; then
-  log "Installing Miniconda"
-  curl -fsSL https://repo.anaconda.com/miniconda/Miniconda3-latest-Linux-x86_64.sh \
-    -o /tmp/miniconda.sh
-  bash /tmp/miniconda.sh -b -p "$HOME/miniconda3"
+# A plain Python 3.12 venv, made by uv, where the serve scripts look by default.
+# uv's own CPython build, not the distribution's: it carries the C headers
+# (Python.h) that the kernel builds below and the JIT kernels at run time
+# compile against. Ubuntu 24.04's python3.12 has none without python3.12-dev.
+VENV="${SGLANG_V100_VENV:-$HOME/sglang-v100-venv}"
+if [[ ! -x "$VENV/bin/python" ]]; then
+  export PATH="$HOME/.local/bin:$PATH"
+  if ! command -v uv >/dev/null 2>&1; then
+    log "Installing uv into ~/.local/bin"
+    curl -LsSf https://astral.sh/uv/install.sh | env UV_NO_MODIFY_PATH=1 sh
+  fi
+  log "Creating the Python 3.12 venv $VENV"
+  uv venv --python 3.12 --managed-python --seed "$VENV" \
+    || die "uv could not create $VENV; a uv older than 0.7 lacks --managed-python (run: uv self update)."
 fi
+"$VENV/bin/python" -c 'import sys; assert sys.version_info[:2] == (3, 12), sys.version' \
+  || die "$VENV is not a Python 3.12 environment; move it aside or set SGLANG_V100_VENV."
+"$VENV/bin/python" -c 'import os, sys, sysconfig; sys.exit(not os.path.isfile(os.path.join(sysconfig.get_paths()["include"], "Python.h")))' \
+  || die "$VENV's Python has no C headers (Python.h), which the kernel builds need. Install them (Ubuntu: sudo apt-get install python3.12-dev) or move the venv aside to let this script make one with uv's Python."
+export VIRTUAL_ENV="$VENV"
+export PATH="$VENV/bin:$PATH"
 
-CONDA_EXE="$(command -v conda || true)"
-[[ -n "$CONDA_EXE" ]] || CONDA_EXE="$HOME/miniconda3/bin/conda"
-[[ -x "$CONDA_EXE" ]] || die "conda was not found after installation."
-# shellcheck disable=SC1090
-. "$(dirname "$(dirname "$CONDA_EXE")")/etc/profile.d/conda.sh"
-
-if ! conda env list | awk '{print $1}' | grep -qx sglang-v100; then
-  conda create -y -n sglang-v100 python=3.12 pip
-fi
-conda activate sglang-v100
-
-export CUDA_HOME=/usr/local/cuda-12.8
+export CUDA_HOME="$FOUND_CUDA"
 export PATH="$CUDA_HOME/bin:$PATH"
 export CUDAHOSTCXX=/usr/bin/g++-12
 export TORCH_CUDA_ARCH_LIST=7.0
@@ -275,13 +307,20 @@ export MARLIN_V100_REPO="${MARLIN_V100_REPO:-$DEPS_ROOT/marlin-v100}"
 export MARLIN_V100_REF="${MARLIN_V100_REF:-6d72a49939701d26b15b617a4cd2423174adb2d1}"
 bash "$REPO_ROOT/scripts/setup_v100_marlin.sh"
 
-log "Running SM70 smoke checks and precompiling first-chat sampling"
-if ! SGLANG_V100_FLASHINFER_DIR="$FLASHINFER_DIR" \
-  bash "$REPO_ROOT/scripts/smoke_v100.sh"; then
+# With the CUDA_HOME the serve scripts will use, so the first serve reuses its
+# FlashInfer sampling build (about 90 s).
+log "Running the SM70 smoke check and building FlashInfer's sampling module"
+if ! CUDA_HOME="$SERVE_CUDA_HOME" SGLANG_V100_FLASHINFER_DIR="$FLASHINFER_DIR" \
+  SGLANG_V100_PYTHON="$VENV/bin/python" bash "$REPO_ROOT/scripts/smoke_v100.sh"; then
   printf '\n[install_v100] All expensive builds completed successfully.\n' >&2
   printf '[install_v100] Rerun only validation (no rebuild) with:\n' >&2
   printf '  bash %q\n' "$REPO_ROOT/scripts/smoke_v100.sh" >&2
   exit 1
 fi
 
-log "Complete. Run: conda activate sglang-v100"
+[[ -z "$SERVE_CUDA_NOTE" ]] || log "$SERVE_CUDA_NOTE"
+if [[ "$VENV" == "$HOME/sglang-v100-venv" ]]; then
+  log "Complete. The serve scripts use $VENV; activate it with: source $VENV/bin/activate"
+else
+  log "Complete. Export SGLANG_V100_VENV=$VENV for the serve scripts and the smoke check."
+fi

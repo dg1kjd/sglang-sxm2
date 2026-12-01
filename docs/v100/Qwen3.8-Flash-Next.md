@@ -5,13 +5,15 @@
 The checkpoint is local-inference-lab's quantization-aware distilled (QAD) NVFP4 export of Qwen3.8-Flash-Next, 99 GiB: NVFP4 routed experts and n-gram (PLE) table, MXFP8 shared experts and attention projections, trained against the BF16 model. It is the multimodal export, so the vision tower comes with it. `language_model_only: false` in `config.json` is the check. The model stays under its own license (qwen-community-1.0).
 
 ```bash
-pip install -U "huggingface_hub[cli]"
+# `hf` comes with the venv (huggingface_hub is in requirements.txt).
 hf download local-inference-lab/Qwen3.8-Flash-Next-NVFP4 \
   --revision 6c01ac378d22f6652c9f392c87700496eca8e5dc \
   --local-dir ~/models/Qwen3.8-Flash-Next-NVFP4-QAD
 
 export FLASH_NEXT_MODEL=~/models/Qwen3.8-Flash-Next-NVFP4-QAD
 ```
+
+Or set `SGLANG_V100_FETCH_WEIGHTS=1` when you start the serve script: it downloads this revision into the model directory if that does not exist yet, and checks every file's size and safetensors header before the first load.
 
 | | |
 |---|---|
@@ -77,7 +79,7 @@ Cold prefill runs at 4,380 tok/s at 32k and 4,270 tok/s at 190k. Each tool turn 
 | subagent 2, cold / turns 2–3 | 4.43 s / 331, 291 ms |
 | main | 381 ms |
 
-**Host memory.** About 84 GB (78 GiB) with the recipe below, measured as the rise in the system's used memory after a 200K-token request: 56 GiB in 1 GiB hugepages (per rank, 7 for the PLE table and 7 for the host KV pool), 18 GiB for the engine processes, which include the host sparse-index and Mamba pools, and about 3 GiB of kernel and driver memory.
+**Host memory.** About 84 GB (78 GiB) with the recipe below, measured as the rise in the system's used memory after a 200K-token request: 56 GiB in 1 GiB hugepages (per rank, 7 for the PLE table and 7 for the host KV pool), 18 GiB for the engine processes, which include the host sparse-index and Mamba pools, and about 3 GiB of kernel and driver memory. The 1 GiB hugepages are optional: the engine uses them when the host has that pool reserved (as for DeepSeek-V4.1-Flash) and ordinary pinned memory otherwise (`SGLANG_QWEN_HOST_HUGETLB=0` skips the pool); the log says which.
 
 ## Reference recipe
 
@@ -92,6 +94,9 @@ Expanded (what that script runs for `mtp`). The env block is not implied by the 
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1,2,3
+export TORCH_CUDA_ARCH_LIST=7.0
+export FLASHINFER_DISABLE_VERSION_CHECK=1
+export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 export SGLANG_CUSTOM_ALLREDUCE_ALGO=1stage
 export SGLANG_MAMBA_CONV_DTYPE=float16
 export SGLANG_MAMBA_SSM_DTYPE=float16

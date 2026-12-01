@@ -6,6 +6,8 @@
 #   qwen38 [mtp|target]
 #                    Qwen3.8-Flash-Next, 4 GPUs, 11435   (FLASH_NEXT_MODEL)
 #   dsv41            DeepSeek-V4.1-Flash, 8 GPUs, 11435  (MODEL_PATH)
+#   hy4              Hy4-flash, 8 GPUs, 11435            (HY4_MODEL)
+#   sensenova        SenseNova-Loop-9B, 4 GPUs per copy, 11435  (SENSENOVA_MODEL)
 #   h3 [fl2va|ref2va]
 #                    MiniMax-H3 video, 4 GPUs, 30010     (H3_MODEL)
 #   smoke            kernel registration check only
@@ -34,6 +36,9 @@ case "${1:-}" in
   hy4)
     shift; smoke
     exec bash scripts/serve_hy4_flash_nvfp4_v100.sh "$@" ;;
+  sensenova)
+    shift; smoke
+    exec bash scripts/serve_sensenova_loop_v100.sh "$@" ;;
   h3)
     shift; smoke
     exec bash scripts/serve_minimax_h3_v100.sh "$@" ;;

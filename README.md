@@ -7,7 +7,7 @@
 **An agentic-coding inference engine for N× V100-SXM2.**
 
 Current open-weight models on Volta GPUs, with long context, tool calls, and the native Anthropic Messages API, so Claude Code connects directly.
-SXM2 (NVLink) is only needed for speed. Any set of 32 GB V100s works, PCIe cards included.
+SXM2 (NVLink) is only needed for speed. Any set of 32 GB V100s should work, PCIe cards included, but PCIe has not been tested yet.
 
 </div>
 
@@ -19,7 +19,7 @@ SXM2 (NVLink) is only needed for speed. Any set of 32 GB V100s works, PCIe cards
 |---|---|---|---|
 | **[GLM-5.3-Flash](docs/v100/GLM-5.3-Flash.md)**, 320B MoE, NVFP4, MTP | 8× V100 32 GB | 240k | **Agentic coding.** The primary model, with image and video input |
 | **[Qwen3.8-Flash-Next](docs/v100/Qwen3.8-Flash-Next.md)**, 125B MoE, NVFP4, MTP | 4× V100 32 GB | 262k | Coding and chat on four cards, image input, up to 3 parallel requests |
-| **[DeepSeek-V4.1-Flash](docs/v100/DeepSeek-V4.1-Flash.md)**, official MXFP8 + MXFP4, DSpark | 8× V100 32 GB, ~300 GiB host RAM | 256k | **Best reasoning and world knowledge** here. The full official checkpoint, for agentic coding where answer quality matters more than speed |
+| **[DeepSeek-V4.1-Flash](docs/v100/DeepSeek-V4.1-Flash.md)**, official MXFP8 + MXFP4, DSpark | 8× V100 32 GB, ~300 GiB host RAM | 262k | **Best reasoning and world knowledge** here. The full official checkpoint, for agentic coding where answer quality matters more than speed |
 | **[Hy4-flash](docs/v100/Hy4-flash.md)**, 220B MoE, NVFP4, DFly | 8× V100 32 GB | 262k | New. Fast tool-call turns over the full 262k context, image and video input. Still being evaluated against GLM-5.3-Flash |
 | **[MiniMax-H3](docs/v100/MiniMax-H3.md)**, video + audio | 4× V100 32 GB | 4–15 s clips | Text-to-video, keyframes, reference image/video/audio |
 | **[SenseNova-Loop-9B](docs/v100/SenseNova-Loop-9B.md)**, 9B looped, fp16 *(experimental)* | 4× V100 32 GB | 262k | Experimental. A small model with image input, 12 parallel requests per 4 GPUs. With 8 GPUs, `SENSENOVA_DP=2` runs a second copy |
@@ -37,13 +37,13 @@ Measured on 8× V100-SXM2-32GB (two NVLink quads joined by bridges), one request
 
 ### GLM-5.3-Flash: fast tool-call turns
 
-In an agent loop most turns append a tool result of a few hundred tokens to a long conversation. Those turns only prefill the new tokens, so the answer starts in well under a second, up to 190k context from the second tool turn on.
+In an agent loop most turns append a tool result of a few hundred tokens to a long conversation. Those turns only prefill the new tokens, so the answer starts in under a second, up to 190k context.
 
 | Conversation length | First turn (cold) | Each following tool-call turn |
 |---|---:|---:|
 | 32k tokens | 16 s | 0.52–0.60 s |
 | 128k tokens | 67 s | 0.62–0.71 s |
-| 190k tokens | 110 s | 0.64–1.17 s |
+| 190k tokens | 110 s | 0.64–0.82 s |
 
 - **Decode:** ~177 tok/s, with MTP accepting ~2.9 tokens per step.
 - **Images and video cost no context.** The vision tower runs from host memory. A 3840×2160 image takes ~6 s.
@@ -90,7 +90,7 @@ On 4 GPUs, a 5 s 960×544 clip takes 50 steps of 10–12 s each. A 5 s 1344×768
 A 9B model that runs layers 4–27 twice for each token. It runs in fp16 on 4 GPUs, without MTP.
 
 - **Decode:** ~70 tok/s for one stream, ~617 tok/s summed over 12 streams at ~19k context. Up to 12 requests run at once. The KV pool holds 854k tokens, so about three of them can be at the full 262k context. On an 8-GPU host, `SENSENOVA_DP=2` (or `auto`) runs a second copy on the other four GPUs behind the same port: 1051 tok/s over 24 streams, for batch jobs (each copy keeps its own prefix cache).
-- **Turns:** a short tool-call turn answers in ~0.11 s. With a 245k conversation cached, a short follow-up question takes ~1.4 s; the cold 245k prompt takes ~110–130 s.
+- **Turns:** a short tool-call turn answers in ~0.11 s. With a 245k conversation cached, a short follow-up question takes ~1.4 s; the cold 245k prompt takes ~130 s.
 - **Images:** a 3840×2160 image (8,202 tokens) takes ~4 s.
 - **Sampling:** without a top-k cut the model can draw a very unlikely token and then repeat it until `max_tokens` ([Known issues](docs/v100/Known-Issues.md)). The serve script therefore sets top_k 20 for requests that set none. A request's own `top_k` wins.
 - **Thinking** is on by default. Turn it off with `"chat_template_kwargs": {"enable_thinking": false}` (OpenAI) or `"thinking": {"type": "disabled"}` (Anthropic). There are no effort levels.
@@ -106,8 +106,8 @@ A 9B model that runs layers 4–27 twice for each token. It runs in fp16 on 4 GP
 
 - **GPUs:** V100 with **32 GB**. SXM2 with NVLink is the measured setup. PCIe V100s run the same scripts, slower; GLM and Qwen need the interconnect switches under "PCIe V100s" on their pages.
 - **Host RAM:** GLM ~23 GB, up to ~29 GB with images. Hy4 ~38 GB, up to ~4 GB more with images. Qwen ~84 GB (PLE table and host KV tier), so plan for 96 GB. DeepSeek ~300 GiB (Engram on 1 GiB hugepages plus pinned expert spill). SenseNova ~15 GB. Each model page has the breakdown.
-- **Disk:** GLM 189 GiB, Hy4 150 GiB, Qwen 99 GiB, DeepSeek 475 GiB, SenseNova 18 GiB, plus the H3 checkpoint.
-- **CUDA 12.8 or 12.9.** CUDA 13 dropped Volta.
+- **Disk:** GLM 189 GiB, Hy4 150 GiB, Qwen 99 GiB, DeepSeek 475 GiB, SenseNova 18 GiB, MiniMax-H3 196 GiB.
+- **CUDA 12.8 or 12.9.** CUDA 13 dropped Volta. The installer uses one that is installed, or installs 12.8 from NVIDIA's apt repository. That repository has no CUDA 12 for Ubuntu 26.04: install 12.9 there with NVIDIA's runfile (toolkit only) first.
 - **GCC ≤ 14** with a working `cc1plus`. CUDA 12.9 rejects GCC 15, which many distros now default to.
 - **Python 3.12**, Linux. `ffmpeg` and `ffprobe` for MiniMax-H3.
 
@@ -117,10 +117,11 @@ A 9B model that runs layers 4–27 twice for each token. It runs in fp16 on 4 GP
 git clone https://github.com/dg1kjd/sglang-sxm2.git
 cd sglang-sxm2
 
-# System deps, Python env, patched FlashInfer, TurboMind, sglang-kernel, Marlin.
+# System deps, a Python 3.12 venv in ~/sglang-v100-venv (made with uv),
+# patched FlashInfer, TurboMind, sglang-kernel, Marlin.
 # About an hour, most of it nvcc.
 bash scripts/install_v100.sh
-conda activate sglang-v100
+source ~/sglang-v100-venv/bin/activate
 
 # Check that the Volta kernels registered.
 bash scripts/smoke_v100.sh
@@ -128,30 +129,37 @@ bash scripts/smoke_v100.sh
 
 Run the smoke check. A server that is missing the Volta kernels still starts and answers, but its MoE layers return zeros. [docs/v100/INSTALL.md](docs/v100/INSTALL.md) walks through each step and what to do when one fails, including running the server as a systemd service.
 
+**Upgrading: `install_v100.sh` now builds into a venv in `~/sglang-v100-venv` (made with uv) instead of the conda env `sglang-v100`; a fresh Miniconda stops at Anaconda's terms-of-service check. An existing conda install keeps working while it is activated. To rebuild into it, run the installer with `SGLANG_V100_VENV=~/miniconda3/envs/sglang-v100`.**
+
 ### Docker
 
 The image builds the same stack from source. No pre-built image is published. You need Docker with the NVIDIA Container Toolkit and a host driver from the R570 series or newer (the image uses CUDA 12.8).
 
 ```bash
 docker compose -f docker/v100-compose.yaml build glm53  # about an hour; one image for all models
-docker compose -f docker/v100-compose.yaml up glm53     # or hy4, qwen38, dsv41, h3
+docker compose -f docker/v100-compose.yaml up glm53     # or hy4, qwen38, dsv41, sensenova, h3
 ```
 
-Checkpoints are read from `MODELS_DIR` (default `~/models`) under the directory names used in [Run](#run). DeepSeek-V4.1-Flash still needs the 1 GiB hugepages reserved on the host. [INSTALL.md](docs/v100/INSTALL.md#docker) has the details.
+Checkpoints live in `MODELS_DIR` (default `~/models`) under the directory names used in [Run](#run). A missing one is downloaded there at the first start, at the tested revision, after a check that the disk has room ([sizes](#requirements)). With `sudo`, give variables after it (`sudo MODELS_DIR=$HOME/models docker compose ...`): sudo drops your environment, and its `~` is `/root`. DeepSeek-V4.1-Flash still needs the 1 GiB hugepages reserved on the host. [INSTALL.md](docs/v100/INSTALL.md#docker) has the details.
 
 ## Run
 
 **Upgrading: the server now refuses to start while a removed environment variable is set, and names the replacement. Old DeepSeek-V4.1 setups hit this with `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE`, `SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT` or `SGLANG_OPT_DSV41_ENGRAM_PEER_SHARDS` (now `--engram-config`, which the script passes) and `SGLANG_ENABLE_DSV41_REQUEST_WINDOW` (now `--enable-encoder-swa-bounded-replay`). Unset them, also in a systemd env file or your own launch script.**
 
-**Upgrading, Qwen3.8: we switched to [local-inference-lab's QAD checkpoint](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-NVFP4) (download below), and Docker's `qwen38` service now loads `Qwen3.8-Flash-Next-NVFP4-QAD` from `MODELS_DIR`. [RadixArk's checkpoint](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) should still work (Docker: `QWEN38_CHECKPOINT=Qwen3.8-Flash-Next-NVFP4`), but we no longer test it. The QAD weights stay closer to the 16-bit model: RadixArk's now and then emit an odd token where 4-bit rounding leaves two tokens nearly tied.**
+**Upgrading, Docker: a missing checkpoint is now downloaded into `MODELS_DIR`, which is mounted writable for that. `SGLANG_V100_FETCH_WEIGHTS=0` turns the download off.**
+
+**Upgrading, Qwen3.8: we switched to [local-inference-lab's QAD checkpoint](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-NVFP4) (download below), and Docker's `qwen38` service now loads `Qwen3.8-Flash-Next-NVFP4-QAD` from `MODELS_DIR`. [RadixArk's checkpoint](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) should still work (Docker: `QWEN38_CHECKPOINT=Qwen3.8-Flash-Next-NVFP4`; download it yourself, the automatic download fetches the QAD checkpoint), but we no longer test it. The QAD weights stay closer to the 16-bit model: RadixArk's now and then emit an odd token where 4-bit rounding leaves two tokens nearly tied.**
+
+**Upgrading, Qwen3.8: the first launch after this update deletes the model's pages in the disk tier (`~/hicache_storage`) once, so its first long prompts prefill cold. Older scripts missed the page file names SGLang has used since 2026-11 and could keep pages written under other weights, such as RadixArk's.**
 
 One language model at a time. All of them bind `0.0.0.0:11435` (`SGLANG_V100_HOST`, `SGLANG_V100_PORT`). The first launch compiles JIT kernels for several minutes.
 
 ```bash
-pip install -U "huggingface_hub[cli]"
+# `hf` comes with the venv. Each download pins the revision the scripts are tested with.
 
 # GLM-5.3-Flash, 8 GPUs
-hf download RadixArk/GLM-5.3-Flash-NVFP4 --local-dir ~/models/GLM-5.3-Flash-NVFP4
+hf download RadixArk/GLM-5.3-Flash-NVFP4 --revision f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35 \
+  --local-dir ~/models/GLM-5.3-Flash-NVFP4
 GLM53_MODEL=~/models/GLM-5.3-Flash-NVFP4 bash scripts/serve_glm53_flash_nvfp4_v100.sh
 
 # Hy4-flash, 8 GPUs, DFly on
@@ -165,18 +173,24 @@ hf download local-inference-lab/Qwen3.8-Flash-Next-NVFP4 --revision 6c01ac378d22
 FLASH_NEXT_MODEL=~/models/Qwen3.8-Flash-Next-NVFP4-QAD bash scripts/serve_qwen38_flash_next_nvfp4_v100.sh mtp
 
 # DeepSeek-V4.1-Flash, 8 GPUs (reserve 1 GiB hugepages and turn MGLRU off first, see its page)
-hf download deepseek-ai/DeepSeek-V4.1-Flash --local-dir ~/models/DeepSeek-V4.1-Flash
+hf download deepseek-ai/DeepSeek-V4.1-Flash --revision dba1be0a40aa45a94ad051997016db3960a90277 \
+  --local-dir ~/models/DeepSeek-V4.1-Flash
 MODEL_PATH=~/models/DeepSeek-V4.1-Flash bash scripts/serve_dsv41_v100.sh
 
-# MiniMax-H3 video, 4 GPUs, port 30010
-hf download MiniMaxAI/MiniMax-H3 --local-dir ~/models/MiniMax-H3
+# MiniMax-H3 video, 4 GPUs, port 30010. Two partitions; Ref2VA links FL2VA's shared parts.
+hf download MiniMaxAI/MiniMax-H3 --revision 42ed227ee7df40d41602854ae760620d6eb651fe \
+  --include "FL2VA/*" --include "Ref2VA/model_index.json" --include "Ref2VA/transformer/*" \
+  --local-dir ~/models/MiniMax-H3
+for d in audio_vae processor text_encoder tokenizer video_vae; do ln -s ../FL2VA/$d ~/models/MiniMax-H3/Ref2VA/$d; done
 H3_MODEL=~/models/MiniMax-H3 bash scripts/serve_minimax_h3_v100.sh
 
-# SenseNova-Loop-9B (experimental), 4 GPUs. The repository is gated: accept its
-# terms on its Hugging Face page and run `hf auth login` first.
-hf download sensenova/SenseNova-Loop-9B --local-dir ~/models/SenseNova-Loop-9B
+# SenseNova-Loop-9B (experimental), 4 GPUs
+hf download sensenova/SenseNova-Loop-9B --revision 3e1ba6e8ac98090f9f7c03a55f26269eb3850fb6 \
+  --exclude "assets/*" --exclude "mtp.safetensors" --local-dir ~/models/SenseNova-Loop-9B
 SENSENOVA_MODEL=~/models/SenseNova-Loop-9B bash scripts/serve_sensenova_loop_v100.sh
 ```
+
+Instead of `hf download`, put `SGLANG_V100_FETCH_WEIGHTS=1` in front of a serve command: when the model directory does not exist, the script downloads the same revision into it and checks every file's size and safetensors header first. DeepSeek-V4.1-Flash then stops, so you can drop the page cache before its first load.
 
 The server is ready when the log says `The server is fired up and ready to roll!`.
 
@@ -206,8 +220,7 @@ These models reason before they answer. An empty `content` with a large `complet
 
 - **One agent session per server** for GLM, Hy4 and DeepSeek (`--max-running-requests 1`). Further requests queue. Qwen takes up to three streams.
 - **DeepSeek-V4.1-Flash keeps one conversation resident** (the last four on disk). A new conversation prefills from scratch, and a long uncached suffix runs at about 300 tok/s.
-- **GLM: the first tool turn after a cold 190k prompt takes ~1.15 s** (the next ones 0.64–0.70 s). Not found yet.
-- **Not soaked for days.** DeepSeek carried a multi-hour Claude Code session and Qwen an hour of mixed load. GLM and Hy4 have no multi-hour soak yet.
+- **Not soaked for days.** DeepSeek carried a multi-hour Claude Code session and Qwen an hour of mixed load. GLM and Hy4 have had multi-hour soaks too.
 - **SenseNova-Loop-9B is experimental.** It passed short checks (gsm8k, a 245k needle, tool calls, images, thinking on and off) but has not carried a long session.
 - **Volta has no bf16 and no FP4/FP8 hardware.** Everything runs as fp16 with weight-only 4/8-bit kernels, so numerics differ slightly from a Hopper run of the same checkpoint.
 

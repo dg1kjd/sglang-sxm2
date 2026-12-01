@@ -4,16 +4,18 @@ Tencent Hy4-flash on 8× V100-SXM2-32GB, set up for one agentic coding session: 
 
 ## Get the model
 
-The validated checkpoint is Avifenesh's NVFP4 quantisation of Hy4-flash (ModelOpt layout, 151 GB on disk). The DFly drafter and the vision tower are in the same repo. The checkpoint is not an official Tencent release; it carries the base model's Tencent Hy License 1.0.
+The validated checkpoint is Avifenesh's NVFP4 quantisation of Hy4-flash (ModelOpt layout, 150 GiB). The DFly drafter and the vision tower are in the same repo. The checkpoint is not an official Tencent release; it carries the base model's Tencent Hy License 1.0.
 
 ```bash
-pip install -U "huggingface_hub[cli]"
+# `hf` comes with the venv (huggingface_hub is in requirements.txt).
 hf download Avifenesh/Hy4-flash-NVFP4 \
   --revision f9eac06cf022cfd3dc2e8ed423922466b2adcd87 \
   --local-dir ~/models/Hy4-flash-NVFP4
 
 export HY4_MODEL=~/models/Hy4-flash-NVFP4
 ```
+
+Or set `SGLANG_V100_FETCH_WEIGHTS=1` when you start the serve script: it downloads this revision into the model directory if that does not exist yet, and checks every file's size and safetensors header before the first load.
 
 | | |
 |---|---|
@@ -192,7 +194,7 @@ python -m sglang.launch_server \
 - With many agents taking turns, the sliding-window pool (28,672 tokens) decides how many conversations stay cached: in a 14-agent round-robin test, 1 turn in 83 lost part of its cached prefix.
 - Videos are capped at 32,768 tokens per video (`HY4_VIDEO_MAX_TOKENS`).
 - Greedy output with DFly differs from greedy output without it (see [Accuracy](#accuracy)).
-- Checked with the benchmarks above, GSM8K and RULER2. No multi-hour soak yet.
+- Checked with the benchmarks above, GSM8K, RULER2 and multi-hour soaks. No multi-day soak.
 
 ## PCIe V100s
 

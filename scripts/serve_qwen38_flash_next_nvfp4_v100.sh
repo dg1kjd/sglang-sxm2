@@ -13,6 +13,7 @@
 #
 # Env overrides:
 #   FLASH_NEXT_MODEL=/path/to/Qwen3.8-Flash-Next-NVFP4-QAD   (required)
+#   SGLANG_V100_FETCH_WEIGHTS=0   (1: download the tested revision if FLASH_NEXT_MODEL does not exist)
 #   SGLANG_V100_VENV=/path/to/venv                       (default: $HOME/sglang-v100-venv)
 #   FLASH_NEXT_GPUS=0,1,2,3    (one 4-GPU NVLink domain)
 #   SGLANG_V100_HOST=0.0.0.0          (shared with DSV41)
@@ -32,6 +33,10 @@ VENV="${SGLANG_V100_VENV:-$HOME/sglang-v100-venv}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${FLASH_NEXT_MODEL:-}"
 [[ -n "$MODEL" ]] || { echo "set FLASH_NEXT_MODEL to the Qwen3.8-Flash-Next-NVFP4-QAD download" >&2; exit 1; }
+# SGLANG_V100_FETCH_WEIGHTS=1: download the tested checkpoint (scripts/v100_weights.json) when FLASH_NEXT_MODEL does not exist.
+if [[ ! -e "$MODEL" && "${SGLANG_V100_FETCH_WEIGHTS:-0}" == 1 ]]; then
+  "$VENV/bin/python" -I "$REPO/scripts/fetch_weights_v100.py" qwen38 "$MODEL"
+fi
 [[ -f "$MODEL/config.json" ]] || { echo "no config.json at $MODEL" >&2; exit 1; }
 
 export CUDA_VISIBLE_DEVICES="${FLASH_NEXT_GPUS:-0,1,2,3}"

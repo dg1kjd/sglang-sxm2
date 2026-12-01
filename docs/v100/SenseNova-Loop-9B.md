@@ -2,19 +2,23 @@
 
 ## Get the model
 
-The checkpoint is the official BF16 release, 18 GB, served in fp16. The repository is gated: accept its terms on its Hugging Face page and log in first. The model stays under its own license (Apache 2.0).
+The checkpoint is the official BF16 release, 17.6 GiB, served in fp16. The model stays under its own license (Apache 2.0). The repository was gated at release; if Hugging Face asks for a login, accept its terms on the model page and run `hf auth login`. The weights and index below are the tested ones: later revisions add an MTP draft file that this server does not use yet.
 
 ```bash
-pip install -U "huggingface_hub[cli]"
-hf auth login
-hf download sensenova/SenseNova-Loop-9B --local-dir ~/models/SenseNova-Loop-9B
+# `hf` comes with the venv (huggingface_hub is in requirements.txt).
+hf download sensenova/SenseNova-Loop-9B \
+  --revision 3e1ba6e8ac98090f9f7c03a55f26269eb3850fb6 \
+  --exclude "assets/*" --exclude "mtp.safetensors" \
+  --local-dir ~/models/SenseNova-Loop-9B
 
 export SENSENOVA_MODEL=~/models/SenseNova-Loop-9B
 ```
 
+Or set `SGLANG_V100_FETCH_WEIGHTS=1` when you start the serve script: it downloads this revision into the model directory if that does not exist yet, and checks every file's size and safetensors header before the first load.
+
 | | |
 |---|---|
-| checkpoint | [`sensenova/SenseNova-Loop-9B`](https://huggingface.co/sensenova/SenseNova-Loop-9B) |
+| checkpoint | [`sensenova/SenseNova-Loop-9B`](https://huggingface.co/sensenova/SenseNova-Loop-9B), revision `3e1ba6e8` |
 | architecture | 32 layers, three linear-attention (Gated DeltaNet) layers to one full-attention layer; layers 4–27 run twice for each token, with two residual streams (mHC) |
 | precision | fp16 weights and KV cache at runtime, mHC routers in fp32 |
 | model code | upstream SGLang PR [#47281](https://github.com/sgl-project/sglang/pull/47281), plus fused Volta kernels for the mHC router and merge |
@@ -93,10 +97,13 @@ Expanded (what that script runs). The env block is not implied by the CLI flags.
 
 ```bash
 export CUDA_VISIBLE_DEVICES=0,1,2,3
+export TORCH_CUDA_ARCH_LIST=7.0
+export FLASHINFER_DISABLE_VERSION_CHECK=1
 export SGLANG_CUSTOM_ALLREDUCE_ALGO=1stage
 export SGLANG_SM70_FORCE_FP16=1
 export SGLANG_NUMA_BIND_V2=0
 export SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0
+export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK=1
 
 python -m sglang.launch_server \
   --trust-remote-code \

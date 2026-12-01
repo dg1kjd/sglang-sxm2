@@ -6,7 +6,10 @@ most of these fail *quietly* — a missing sm70 kernel does not raise, it return
 "unavailable" and silently falls back to a path that produces wrong output.
 
 `scripts/install_v100.sh` automates the whole sequence. This document explains
-what it does, so you can run the steps individually when one fails.
+what it does, so you can run the steps individually when one fails. The
+installer uses a CUDA 12.8 or 12.9 that is already installed, or installs 12.8
+from NVIDIA's apt repository, and builds into the venv of step 2
+(`SGLANG_V100_VENV` picks another path).
 
 ---
 
@@ -14,11 +17,27 @@ what it does, so you can run the steps individually when one fails.
 
 ### Hardware
 
-- V100 32 GB: eight for GLM-5.3-Flash and DeepSeek-V4.1-Flash, four for
-  Qwen3.8-Flash-Next and MiniMax-H3. SXM2 with NVLink is the measured setup;
-  PCIe cards work, slower (see each model page).
+- V100 32 GB: eight for GLM-5.3-Flash, Hy4-flash and DeepSeek-V4.1-Flash, four
+  for Qwen3.8-Flash-Next, SenseNova-Loop-9B (per copy) and MiniMax-H3. SXM2
+  with NVLink is the measured setup. PCIe cards are not measured; the GLM,
+  Qwen and Hy4 pages say which switches they need.
 - Host RAM and disk depend on the model. The README's Requirements section
   and each model page under `docs/v100/` list them.
+
+### System packages
+
+What the installer installs on Ubuntu:
+
+```bash
+sudo apt-get install -y build-essential ca-certificates cmake curl ffmpeg git \
+  g++-12 g++-14 jq libnuma-dev libssl-dev ninja-build pkg-config wget
+```
+
+`libssl-dev` is needed at run time as well: at its first start, Qwen's disk
+cache compiles a hash extension against OpenSSL, and without the headers the
+engine stops. ffmpeg is for MiniMax-H3, jq for its examples. SGLang's Rust
+extensions need rustc 1.85 or newer; if the distribution's is older, install
+one with rustup.
 
 ### CUDA
 
@@ -28,6 +47,14 @@ capabilities below 7.5, which includes Volta. There is no workaround.
 ```bash
 /usr/local/cuda/bin/nvcc --version   # expect 12.8 or 12.9
 ```
+
+The serve scripts use `CUDA_HOME`, else `/usr/local/cuda`. If that is another
+CUDA, set `CUDA_HOME` to the 12.8 or 12.9 one (for example
+`export CUDA_HOME=/usr/local/cuda-12.9`) before building and serving.
+
+NVIDIA's apt repository has CUDA 12.8 and 12.9 for Ubuntu 24.04 but only
+CUDA 13 for Ubuntu 26.04. There, install 12.9 with NVIDIA's runfile, toolkit
+only (the reference host runs 12.9 installed that way on Ubuntu 26.04).
 
 ### Host compiler — the one that catches everyone
 
@@ -74,12 +101,18 @@ cd sglang-sxm2
 
 ## 2. Python environment
 
-Python 3.12. Any venv tool works; the reference host uses `uv`.
+Python 3.12 with its C headers (`Python.h`): the kernel builds below and the
+JIT kernels at run time compile against them. The reference host and the
+installer use `uv` with its own CPython build, which has them:
 
 ```bash
-uv venv --python 3.12 ~/sglang-v100-venv
+uv venv --python 3.12 --managed-python ~/sglang-v100-venv
 source ~/sglang-v100-venv/bin/activate
 ```
+
+Another venv tool works too. Built on the distribution's Python, it needs the
+`-dev` package (`python3.12-dev` on Ubuntu 24.04); without it, step 6 stops
+with `fatal error: Python.h: No such file or directory`.
 
 Keep the venv's `bin` on `PATH` for everything below — the JIT kernels shell out
 to `ninja`, which is a venv-local binary with no system copy.
@@ -181,12 +214,31 @@ pip install --force-reinstall --no-deps nvidia-nccl-cu12==2.27.5
 
 Each model page has its download command and checkpoint notes:
 [GLM-5.3-Flash](GLM-5.3-Flash.md), [Qwen3.8-Flash-Next](Qwen3.8-Flash-Next.md),
-[DeepSeek-V4.1-Flash](DeepSeek-V4.1-Flash.md), [MiniMax-H3](MiniMax-H3.md).
+[DeepSeek-V4.1-Flash](DeepSeek-V4.1-Flash.md), [Hy4-flash](Hy4-flash.md),
+[SenseNova-Loop-9B](SenseNova-Loop-9B.md), [MiniMax-H3](MiniMax-H3.md).
+The commands pin the revision the serve scripts are tested with; all of them
+are listed in `scripts/v100_weights.json`.
 
 ```bash
-pip install -U "huggingface_hub[cli]"
-hf download RadixArk/GLM-5.3-Flash-NVFP4 --local-dir ~/models/GLM-5.3-Flash-NVFP4
+# `hf` comes with the venv (huggingface_hub is in requirements.txt).
+hf download RadixArk/GLM-5.3-Flash-NVFP4 --revision f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35 \
+  --local-dir ~/models/GLM-5.3-Flash-NVFP4
 ```
+
+The same can be done by the helper, which also checks every file's size and
+safetensors header against that revision before it moves the directory into
+place:
+
+```bash
+python -I scripts/fetch_weights_v100.py --list                      # models, repos, sizes
+python -I scripts/fetch_weights_v100.py glm53 ~/models/GLM-5.3-Flash-NVFP4
+python -I scripts/fetch_weights_v100.py --check glm53 ~/models/GLM-5.3-Flash-NVFP4
+```
+
+Or set `SGLANG_V100_FETCH_WEIGHTS=1` when you start a serve script: it runs that
+download when the model directory does not exist yet. It downloads into
+`<dir>.partial` (a rerun resumes there) and refuses to start when the disk has
+too little room.
 
 ## 9. Verify
 
@@ -208,11 +260,16 @@ SM70 TurboMind exact AWQ dequantizer: registered
 NCCL: 2.27.5
 ```
 
-If `SGLANG_V100_PYTHON` is not on `PATH`, set it explicitly:
+The check runs the Python the serve scripts use: `SGLANG_V100_VENV` (default
+`~/sglang-v100-venv`), else the active venv. `SGLANG_V100_PYTHON` names one
+directly:
 
 ```bash
 SGLANG_V100_PYTHON=$(which python) bash scripts/smoke_v100.sh
 ```
+
+A first line `Skipping import of cpp extensions due to incompatible torch
+version` comes from torchao and is expected with torch 2.9.1.
 
 ## 10. Serve
 
@@ -240,8 +297,10 @@ ulimit -l      # in the new login: unlimited
 
 The systemd unit and the Docker services set this themselves.
 
-First launch compiles the sm70 JIT kernels; expect several minutes, with every
-rank compiling at once. Later launches reuse `~/.cache/sglang/jit/sm70`.
+First launch compiles the sm70 JIT kernels; expect several minutes. Later
+launches reuse the builds under `~/.cache/sglang`. The first long prompts
+compile a few more kernels, about 10 s for each new size: Qwen3.8's first
+245k-token prompt took 138 s instead of 58 s.
 
 Ready when the log says:
 
@@ -303,7 +362,7 @@ your machine; no pre-built image is published.
 |---|---|
 | `base` | CUDA 12.8.1 devel on Ubuntu 24.04, g++-12 and g++-14, Python 3.12 venv in `/opt/venv` |
 | `builder` | step 3's `requirements.txt` with `--no-deps`, then FlashInfer sm70, TurboMind sm70, sglang-kernel, Marlin V100 and SGLang with its Rust extensions, each its own layer |
-| `runtime` | the venv, FlashInfer and the `python/` tree from `builder`, plus the serve scripts and the entrypoint |
+| `runtime` | `libssl-dev` (for the hash extension Qwen compiles at its first start), the venv, FlashInfer and the `python/` tree from `builder`, the serve scripts and the entrypoint |
 
 The native kernels come before the application code, so a change under
 `python/` rebuilds only the last layers. The last builder step checks that
@@ -318,18 +377,22 @@ build takes about an hour; `MAX_JOBS` caps the compiler parallelism.
 |---|---|---|---|---|
 | `glm53` | GLM-5.3-Flash | 8 | 11435 | `GLM-5.3-Flash-NVFP4` |
 | `hy4` | Hy4-flash, DFly | 8 | 11435 | `Hy4-flash-NVFP4` |
-| `qwen38` | Qwen3.8-Flash-Next, MTP | 4 | 11435 | `Qwen3.8-Flash-Next-NVFP4-QAD` (`QWEN38_CHECKPOINT` picks another) |
+| `qwen38` | Qwen3.8-Flash-Next, MTP | 4 | 11435 | `Qwen3.8-Flash-Next-NVFP4-QAD` (`QWEN38_CHECKPOINT` picks another, which you download yourself) |
 | `dsv41` | DeepSeek-V4.1-Flash | 8 | 11435 | `DeepSeek-V4.1-Flash` |
+| `sensenova` | SenseNova-Loop-9B (experimental) | 4 per copy (`SENSENOVA_DP`) | 11435 | `SenseNova-Loop-9B` |
 | `h3` | MiniMax-H3 video | 4 | 30010 | `MiniMax-H3` |
 
 Every service sits behind a profile of its own name, so nothing starts by
 accident; naming the service on the command line selects it. All services use
 host networking and host IPC (NCCL and the custom all-reduce need both), an
-unlimited `memlock` for pinned host memory, and all GPUs.
+unlimited `memlock` for pinned host memory, and all GPUs. `qwen38` and `dsv41`
+also get `CAP_SYS_NICE`: they place host buffers on NUMA nodes
+(`set_mempolicy`/`mbind`), which Docker's default seccomp profile allows only
+with that capability. DeepSeek-V4.1 stops at startup without it.
 
 | mount | in the container | holds |
 |---|---|---|
-| `${MODELS_DIR:-~/models}` | `/models`, read-only | checkpoints |
+| `${MODELS_DIR:-~/models}` | `/models`, writable | checkpoints; a missing one is downloaded here |
 | volume `sglang-sxm2-cache` | `/root/.cache` | Hugging Face cache, Qwen's host KV tier, DeepSeek's session store, the SM70 kernels built on first use (`sglang/`) |
 | volume `sglang-sxm2-jit` | `/root/sglang-v100-jit` | FlashInfer, TileLang, Triton and Inductor JIT kernels |
 
@@ -345,12 +408,42 @@ MODELS_DIR=/data/models docker compose -f docker/v100-compose.yaml up glm53
 A bare `docker compose build` builds nothing, because every service is behind
 a profile. Start one language model at a time; they share port 11435. The first
 launch of each model compiles its JIT kernels into the `sglang-sxm2-jit`
-volume, about 10 minutes for GLM; later launches start from the cache.
+volume, about 10 minutes for GLM; later launches start from the cache. The
+first long prompts after that compile a few more, about 10 s for each new size.
 
-The serve scripts' variables pass through from the shell, for example
-`SGLANG_V100_HOST=127.0.0.1` to keep the server off the network, or
-`SGLANG_V100_PORT`, `GLM53_GPUS`, `FLASH_NEXT_GPUS`, `H3_GPUS`. On PCIe cards
-without NVLink set `SGLANG_CUSTOM_AR_ALLOW_PCIE=1` for Qwen (see its page).
+A service whose checkpoint directory does not exist under `MODELS_DIR`
+downloads it first, at the revision in `scripts/v100_weights.json`, and checks
+every file before the server loads it. Create `MODELS_DIR` yourself before the
+first start: the container runs as root, and the download hands its files to the
+owner of `MODELS_DIR` (a directory Docker creates is owned by root). With
+`sudo`, give variables after it (`sudo MODELS_DIR=$HOME/models docker compose
+...`): sudo drops your environment, and its `~` is `/root`. The download refuses
+to start when the disk has less room than the checkpoint needs; an interrupted
+download resumes from `<name>.partial`. Set `HF_TOKEN` for a gated repo, and
+`SGLANG_V100_FETCH_WEIGHTS=0` to turn the download off. `dsv41` stops after its
+475 GiB download, so you can drop the host's page cache before the first start
+(see its model page). To download without starting a server:
+
+```bash
+docker compose -f docker/v100-compose.yaml run --rm glm53 \
+  python -I scripts/fetch_weights_v100.py glm53 /models/GLM-5.3-Flash-NVFP4
+```
+
+These variables pass through from the shell; an unset one keeps the serve
+script's default:
+
+| service | variables |
+|---|---|
+| all | `SGLANG_V100_HOST` (`127.0.0.1` keeps the server off the network), `SGLANG_V100_PORT` (language models; `h3` uses `H3_PORT`), `SGLANG_V100_SKIP_STARTUP_CHECK`, `SGLANG_V100_FETCH_WEIGHTS`, `HF_TOKEN` |
+| `glm53` | `GLM53_GPUS`, `GLM53_VISION`, `GLM53_MTP_STEPS`, `GLM53_VIDEO_MAX_TOKENS`, `GLM53_EXTRA_ARGS` |
+| `qwen38` | `QWEN38_CHECKPOINT`, `FLASH_NEXT_GPUS`, `SGLANG_CUSTOM_AR_ALLOW_PCIE`, `FLASH_NEXT_EXTRA_ARGS` |
+| `dsv41` | `SGLANG_DSV41_DSPARK`, `SGLANG_DSV41_CONTEXT_LEN` |
+| `hy4` | `HY4_GPUS`, `HY4_DFLY`, `HY4_VISION`, `HY4_VIDEO_MAX_TOKENS`, `HY4_EXTRA_ARGS` |
+| `sensenova` | `SENSENOVA_DP`, `SENSENOVA_GPUS`, `SENSENOVA_MAX_RUNNING`, `SENSENOVA_TOP_K`, `SENSENOVA_EXTRA_ARGS` |
+| `h3` | `H3_GPUS`, `H3_PORT` |
+
+On PCIe cards without NVLink set `SGLANG_CUSTOM_AR_ALLOW_PCIE=1` for Qwen (see
+its page).
 
 The entrypoint, `docker/v100-entrypoint.sh`, takes the model as its first
 argument and runs the kernel check from step 9 before each model unless
@@ -375,7 +468,6 @@ Failures observed during bring-up, with their causes.
 |---|---|
 | `cannot execute 'cc1plus'` | Default `gcc` is 15 (or has no C++ backend). Set `CC`/`CXX`/`CUDAHOSTCXX`/`NVCC_PREPEND_FLAGS` to GCC 14 — see §0. |
 | `No such file or directory: 'ninja'` | The venv's `bin` is not on `PATH`. The JIT shells out to `ninja`, and there is usually no system copy. |
-| `sglang-kernel is installed with version 0.4.3, which is less than 0.4.6.post1` | Rebuild step 5 from `python/sglang/kernels/aot` (the package moved out of the repo root). |
 | `cannot import name 'AnyTokensFormat' from 'xgrammar.structural_tag'` | xgrammar is older than 0.2.1. |
 | `SM70 NVFP4 decode extension is unavailable` | A relocated `.cu` was not found. All sm70 sources live under `python/sglang/kernels/jit/csrc/`; consumers must resolve them via `sglang.kernels.sm70_paths.sm70_csrc()`. |
 | `ModuleNotFoundError: No module named 'deep_gemm'` during graph capture | An sm90+ backend was imported behind a bare `_is_cuda` gate — and V100 *is* CUDA. Optional backends must load through `_optional_graph_backend_types()`. |

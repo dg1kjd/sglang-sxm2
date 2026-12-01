@@ -45,7 +45,8 @@ the installer fetches them at pinned revisions.
   marlin_v100 -- SM70 Marlin GPTQ/AWQ kernels
     https://github.com/zhinianqin/marlin_v100
 
-  flash-attention-v100 -- FlashAttention for V100
+  flash-attention-v100 -- FlashAttention for V100 (older installers fetched it;
+    the TileLang attention backend has replaced it)
     https://github.com/ai-bond/flash-attention-v100
     BSD 3-Clause License
 

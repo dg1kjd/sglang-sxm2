@@ -9,8 +9,10 @@
 #
 # Env overrides:
 #   H3_MODEL=/path/to/MiniMax-H3          (default: $HOME/models/MiniMax-H3)
+#   SGLANG_V100_FETCH_WEIGHTS=0           (1: download both partitions at the tested revision if H3_MODEL does not exist)
 #   H3_GPUS=0,1,2,3
 #   H3_PORT=30010
+#   H3_HOST                               (default: SGLANG_V100_HOST, else 0.0.0.0)
 #   SGLANG_V100_VENV=/path/to/venv
 set -euo pipefail
 
@@ -26,6 +28,10 @@ VENV="${SGLANG_V100_VENV:-$HOME/sglang-v100-venv}"
 [[ -x "$VENV/bin/sglang" ]] || { echo "no sglang in $VENV; set SGLANG_V100_VENV" >&2; exit 1; }
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 MODEL="${H3_MODEL:-$HOME/models/MiniMax-H3}"
+# SGLANG_V100_FETCH_WEIGHTS=1: download the tested checkpoint (scripts/v100_weights.json) when H3_MODEL does not exist.
+if [[ ! -e "$MODEL" && "${SGLANG_V100_FETCH_WEIGHTS:-0}" == 1 ]]; then
+  "$VENV/bin/python" -I "$REPO/scripts/fetch_weights_v100.py" h3 "$MODEL"
+fi
 [[ -d "$MODEL/$PARTITION" ]] || { echo "no $PARTITION partition at $MODEL" >&2; exit 1; }
 
 export CUDA_VISIBLE_DEVICES="${H3_GPUS:-0,1,2,3}"
@@ -61,5 +67,5 @@ exec "$VENV/bin/sglang" serve \
   --vae-cpu-offload \
   --enable-torch-compile false \
   --warmup-mode off \
-  --host "${H3_HOST:-0.0.0.0}" \
+  --host "${H3_HOST:-${SGLANG_V100_HOST:-0.0.0.0}}" \
   --port "${H3_PORT:-30010}"

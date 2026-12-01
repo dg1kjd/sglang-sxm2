@@ -9,6 +9,7 @@
 #
 # Env overrides:
 #   GLM53_MODEL=/path/to/GLM-5.3-Flash-NVFP4   (required)
+#   SGLANG_V100_FETCH_WEIGHTS=0                (1: download the tested revision if GLM53_MODEL does not exist)
 #   SGLANG_V100_VENV=/path/to/venv             (default: $HOME/sglang-v100-venv)
 #   SGLANG_V100_HOST=0.0.0.0  SGLANG_V100_PORT=11435   (shared with the other V100 scripts)
 #   GLM53_GPUS=0,1,2,3,4,5,6,7
@@ -26,6 +27,10 @@ VENV="${SGLANG_V100_VENV:-$HOME/sglang-v100-venv}"
 [[ -x "$VENV/bin/python" ]] || { echo "no venv at $VENV; set SGLANG_V100_VENV" >&2; exit 1; }
 MODEL="${GLM53_MODEL:-}"
 [[ -n "$MODEL" ]] || { echo "set GLM53_MODEL to the GLM-5.3-Flash-NVFP4 checkout" >&2; exit 1; }
+# SGLANG_V100_FETCH_WEIGHTS=1: download the tested checkpoint (scripts/v100_weights.json) when GLM53_MODEL does not exist.
+if [[ ! -e "$MODEL" && "${SGLANG_V100_FETCH_WEIGHTS:-0}" == 1 ]]; then
+  "$VENV/bin/python" -I "$ROOT/scripts/fetch_weights_v100.py" glm53 "$MODEL"
+fi
 [[ -f "$MODEL/config.json" ]] || { echo "no config.json at $MODEL" >&2; exit 1; }
 
 export CUDA_VISIBLE_DEVICES="${GLM53_GPUS:-0,1,2,3,4,5,6,7}"
@@ -132,7 +137,6 @@ exec "$VENV/bin/python" -m sglang.launch_server \
   --cuda-graph-bs-decode 1 \
   --max-running-requests 1 \
   --max-mamba-cache-size "${GLM53_MAMBA_SLOTS:-12}" \
-  --mamba-max-states-per-path 2 \
   --mamba-full-memory-ratio 0.15 \
   --mamba-radix-cache-strategy extra_buffer \
   --chunked-prefill-size 2048 \

@@ -1,0 +1,42 @@
+{
+  "_about": "Checkpoints the V100 serve scripts are tested with: Hugging Face repo, revision, default directory name. scripts/fetch_weights_v100.py downloads and checks them. include/exclude are glob patterns over repo paths; links are directories that are symlinked to an identical directory instead of downloaded twice.",
+  "glm53": {
+    "repo": "RadixArk/GLM-5.3-Flash-NVFP4",
+    "revision": "f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35",
+    "dir": "GLM-5.3-Flash-NVFP4"
+  },
+  "qwen38": {
+    "repo": "local-inference-lab/Qwen3.8-Flash-Next-NVFP4",
+    "revision": "6c01ac378d22f6652c9f392c87700496eca8e5dc",
+    "dir": "Qwen3.8-Flash-Next-NVFP4-QAD"
+  },
+  "dsv41": {
+    "repo": "deepseek-ai/DeepSeek-V4.1-Flash",
+    "revision": "dba1be0a40aa45a94ad051997016db3960a90277",
+    "dir": "DeepSeek-V4.1-Flash"
+  },
+  "hy4": {
+    "repo": "Avifenesh/Hy4-flash-NVFP4",
+    "revision": "f9eac06cf022cfd3dc2e8ed423922466b2adcd87",
+    "dir": "Hy4-flash-NVFP4"
+  },
+  "h3": {
+    "repo": "MiniMaxAI/MiniMax-H3",
+    "revision": "42ed227ee7df40d41602854ae760620d6eb651fe",
+    "dir": "MiniMax-H3",
+    "include": ["FL2VA/*", "Ref2VA/*"],
+    "links": {
+      "Ref2VA/audio_vae": "FL2VA/audio_vae",
+      "Ref2VA/processor": "FL2VA/processor",
+      "Ref2VA/text_encoder": "FL2VA/text_encoder",
+      "Ref2VA/tokenizer": "FL2VA/tokenizer",
+      "Ref2VA/video_vae": "FL2VA/video_vae"
+    }
+  },
+  "sensenova": {
+    "repo": "sensenova/SenseNova-Loop-9B",
+    "revision": "3e1ba6e8ac98090f9f7c03a55f26269eb3850fb6",
+    "dir": "SenseNova-Loop-9B",
+    "exclude": [".gitattributes", "README*.md", "assets/*", "mtp.safetensors"]
+  }
+}

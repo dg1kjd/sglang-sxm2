@@ -4,19 +4,22 @@ GLM-5.3-Flash on 8× V100-SXM2-32GB, set up for one agentic coding session: a ma
 
 ## Get the model
 
-The validated checkpoint is RadixArk's NVFP4 quantisation (ModelOpt). 190 GB. The MTP draft layer is in the same repo, and so is the vision tower: the server takes images and video (see [Images and video](#images-and-video)). The model is MIT-licensed.
+The validated checkpoint is RadixArk's NVFP4 quantisation (ModelOpt), 189 GiB. The MTP draft layer is in the same repo, and so is the vision tower: the server takes images and video (see [Images and video](#images-and-video)). The model is MIT-licensed.
 
 ```bash
-pip install -U "huggingface_hub[cli]"
+# `hf` comes with the venv (huggingface_hub is in requirements.txt).
 hf download RadixArk/GLM-5.3-Flash-NVFP4 \
+  --revision f46cf340d35a22d0d83d0c1dac8957cf2b1bcd35 \
   --local-dir ~/models/GLM-5.3-Flash-NVFP4
 
 export GLM53_MODEL=~/models/GLM-5.3-Flash-NVFP4
 ```
 
+Or set `SGLANG_V100_FETCH_WEIGHTS=1` when you start the serve script: it downloads this revision into the model directory if that does not exist yet, and checks every file's size and safetensors header before the first load.
+
 | | |
 |---|---|
-| checkpoint | [`RadixArk/GLM-5.3-Flash-NVFP4`](https://huggingface.co/RadixArk/GLM-5.3-Flash-NVFP4) |
+| checkpoint | [`RadixArk/GLM-5.3-Flash-NVFP4`](https://huggingface.co/RadixArk/GLM-5.3-Flash-NVFP4), revision `f46cf340` |
 | base model | [`zai-org/GLM-5.3-Flash-BF16`](https://huggingface.co/zai-org/GLM-5.3-Flash-BF16) |
 | quantisation | NVFP4 weights (W4A4 export) run as W4A16 with FP16 activations, FP16 KV cache. The draft layer's BF16 routed experts are quantised to NVFP4 at load |
 
@@ -54,7 +57,7 @@ The reference recipe below: TP=8, MTP 3 steps / 4 draft tokens, `--max-running-r
 | German prose | 177.2 | 2.89 |
 | **all six** | **177.1** | |
 
-**Agent session** (2026-11-12). Through `/v1/chat/completions` with a `bash` tool: source files as the first user message, then three turns that each append an assistant tool call and its result (~500–700 new tokens). TTFT includes rendering and tokenizing the whole chat on the server. The first request with a new set of tools also compiles its tool-call grammar, about 7 s once per tool set; the rows below were measured after that.
+**Agent session** (2026-11-12). Through `/v1/chat/completions` with a `bash` tool: source files as the first user message, then three turns that each append an assistant tool call and its result (~500–700 new tokens). TTFT includes rendering and tokenizing the whole chat on the server. The first request with a new set of tools also compiled its tool-call grammar, then about 7 s once per tool set (less now, see [Limitations](#limitations)); the rows below were measured after that.
 
 | context | cold first turn | tool turns 1 / 2 / 3 |
 |---|---:|---:|
@@ -64,15 +67,15 @@ The reference recipe below: TP=8, MTP 3 steps / 4 draft tokens, `--max-running-r
 
 The 190k row was measured again on 2026-11-13 with the tokenizer cache fix: the server encodes a GLM-5.3 chat message by message and caches each message, but kept none longer than 131,072 tokens, so a 190k first message was encoded again on every turn (about 0.35 s). Before the fix the same run gave 1134 / 989 / 934 ms. Since 2026-11-26 the first tool turn takes 0.82 s: its long first message is now cached too.
 
-**Main session plus subagents** (2026-11-12). A 190k main conversation, then two fresh ~17k subagent conversations of three turns each, with a main turn after each subagent. The main turns stay cached:
+**Main session plus subagents** (2026-12-01, mean of two runs). A 190k main conversation, then two fresh ~17k subagent conversations of three turns each, with a main turn after each subagent. The main turns stay cached:
 
 | turn | TTFT |
 |---|---:|
-| main, cold / next turn | 103.2 s / 1177 ms |
-| subagent 1, cold / turns 2–3 | 8.46 s / 565, 480 ms |
-| main | 1011 ms |
-| subagent 2, cold / turns 2–3 | 8.44 s / 561, 460 ms |
-| main | 1044 ms |
+| main, cold / next turn | 103.1 s / 822 ms |
+| subagent 1, cold / turns 2–3 | 8.45 s / 581, 495 ms |
+| main | 690 ms |
+| subagent 2, cold / turns 2–3 | 8.44 s / 580, 492 ms |
+| main | 612 ms |
 
 ## Images and video
 
@@ -128,6 +131,7 @@ export SGLANG_DSV41_HIER_AR=1
 export SGLANG_DSV41_HIER_AR_CA=1
 export SGLANG_DSV41_HIER_AR_PUSH=1
 export SGLANG_NVFP4_CKPT_NVFP4_NEXTN_MOE=1
+export SGLANG_GRAMMAR_DISK_CACHE_DIR=~/.cache/sglang/grammar
 export SGLANG_FORCE_CPU_IMAGE_PREPROCESSING=1
 export SGLANG_USE_HOST_VLM_CACHE=1
 export SGLANG_VLM_CACHE_SIZE_MB=512
@@ -151,7 +155,6 @@ python -m sglang.launch_server \
   --cuda-graph-bs-decode 1 \
   --max-running-requests 1 \
   --max-mamba-cache-size 12 \
-  --mamba-max-states-per-path 2 \
   --mamba-full-memory-ratio 0.15 \
   --mamba-radix-cache-strategy extra_buffer \
   --chunked-prefill-size 2048 \
@@ -178,7 +181,8 @@ python -m sglang.launch_server \
 | `--max-running-requests` | 1 | The decode and verify kernels give each row the same result as batch 1 only while the whole launch has at most 4 rows (1 request × 4 draft tokens) |
 | `--mem-fraction-static` | 0.935 | Leaves a 286,464-token KV pool. Without MTP use 0.88 (225,600-token pool, measured 2026-10-06) |
 | `--context-length` | 240,640 | Kept below the pool so prompt plus completion always fits. Without MTP use 223,232 |
-| `--max-mamba-cache-size` / `--mamba-max-states-per-path` | 12 / 2 | A running request pins 4 slots and admission wants 3 free. With 8 slots a subagent call evicted the main session's states, which cost a 100k+ re-prefill on the next main turn |
+| `--max-mamba-cache-size` | 12 | A running request pins 4 slots and admission wants 3 free. With 8 slots a subagent call evicted the main session's states, which cost a 100k+ re-prefill on the next main turn |
+| states per path | 1 (default) | Earlier builds passed `--mamba-max-states-per-path 2`, which upstream has deprecated. With the default checkpoint level 2, a cap of 1 and a cap of 2 gave the same cached tokens, turn latency and output on interleaved subagent sessions, sibling sessions, a 12-turn agent loop and retries of earlier turns (measured 2026-12-01) |
 | prefill chunk | 2048 | The measured value. Larger chunks have not been tried with the memory a 0.935 pool leaves |
 | `--warmups prefix_reuse,sampling` | on | Loads the kernels of a cache hit and a grammar-constrained decode at startup, and builds FlashInfer's sampling module. Otherwise they load on the first real tool turn, when little memory is free, and the first sampled request waits for the build |
 | `--sleep-on-idle` | on | Without it the eight idle scheduler loops keep about 5 CPU cores busy. Decode speed is the same either way |
@@ -191,8 +195,8 @@ Without MTP (`GLM53_MTP_STEPS=0` in the wrapper): drop the five `--speculative-*
 - One request at a time. A second request queues behind the first.
 - Videos are capped at 32,768 tokens per request (`GLM53_VIDEO_MAX_TOKENS`).
 - A fresh subagent conversation pays its own cold prefill (about 8.5 s at 17k tokens).
-- The first request with a new set of tools compiles its tool-call grammar, about 7 s once per tool set.
-- Checked with the benchmarks above and GSM8K (0.926 over 1,319 questions, 5-shot, greedy, with MTP; 2026-11-12). No multi-hour soak yet.
+- The first request with a new set of tools compiles its tool-call grammar. Since 2026-11-17 one rank compiles it and the other seven load it: a 2k-token request with a new tool set took 3.97 s to its first token, against 8.05 s when all eight compiled it. The script keeps compiled grammars in `~/.cache/sglang/grammar` (`SGLANG_GRAMMAR_DISK_CACHE_DIR`; empty turns it off), so after a restart a known tool set took 1.69 s.
+- Checked with the benchmarks above and GSM8K (0.926 over 1,319 questions, 5-shot, greedy, with MTP; 2026-11-12), and multi-hour soaks. No multi-day soak.
 
 ## PCIe V100s
 

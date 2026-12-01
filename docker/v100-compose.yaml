@@ -6,11 +6,14 @@
 #   docker compose -f docker/v100-compose.yaml up qwen38
 #   docker compose -f docker/v100-compose.yaml up dsv41
 #   docker compose -f docker/v100-compose.yaml up hy4
+#   docker compose -f docker/v100-compose.yaml up sensenova
 #   docker compose -f docker/v100-compose.yaml up h3
 #
-# Checkpoints are read from MODELS_DIR (default ~/models), one directory per
-# model under the names below. The first launch of each model compiles JIT
-# kernels into the sglang-sxm2-cache volume; later launches reuse them.
+# Checkpoints live in MODELS_DIR (default ~/models), one directory per model
+# under the names below. A missing one is downloaded there first, at the
+# revision in scripts/v100_weights.json (SGLANG_V100_FETCH_WEIGHTS=0 turns that
+# off). The first launch of each model compiles JIT kernels into the cache
+# volumes; later launches reuse them.
 
 x-v100: &v100
   image: sglang-sxm2:latest
@@ -27,7 +30,8 @@ x-v100: &v100
     memlock: -1
     stack: 67108864
   volumes:
-    - ${MODELS_DIR:-${HOME}/models}:/models:ro
+    # Writable for the download; the server only reads it.
+    - ${MODELS_DIR:-${HOME}/models}:/models
     - sglang-sxm2-cache:/root/.cache
     - sglang-sxm2-jit:/root/sglang-v100-jit
   deploy:
@@ -42,6 +46,8 @@ x-env: &env
   SGLANG_V100_HOST: ${SGLANG_V100_HOST:-0.0.0.0}
   SGLANG_V100_PORT: ${SGLANG_V100_PORT:-11435}
   SGLANG_V100_SKIP_STARTUP_CHECK: ${SGLANG_V100_SKIP_STARTUP_CHECK:-0}
+  SGLANG_V100_FETCH_WEIGHTS: ${SGLANG_V100_FETCH_WEIGHTS:-1}
+  HF_TOKEN: ${HF_TOKEN:-}
 
 services:
   glm53:
@@ -52,25 +58,40 @@ services:
       <<: *env
       GLM53_MODEL: /models/GLM-5.3-Flash-NVFP4
       GLM53_GPUS: ${GLM53_GPUS:-0,1,2,3,4,5,6,7}
+      # Empty means the script's default.
+      GLM53_VISION: ${GLM53_VISION:-}
+      GLM53_MTP_STEPS: ${GLM53_MTP_STEPS:-}
+      GLM53_VIDEO_MAX_TOKENS: ${GLM53_VIDEO_MAX_TOKENS:-}
+      GLM53_EXTRA_ARGS: ${GLM53_EXTRA_ARGS:-}
 
   qwen38:
     <<: *v100
     profiles: [qwen38]
     command: [qwen38, mtp]
+    # NUMA placement of host buffers (set_mempolicy/mbind), which Docker's default
+    # seccomp profile allows only with this capability. Without it the 1 GiB hugepage
+    # tables fall back to ordinary pinned memory.
+    cap_add: [SYS_NICE]
     environment:
       <<: *env
       # local-inference-lab's QAD checkpoint; QWEN38_CHECKPOINT picks another directory under MODELS_DIR.
+      # Download that one yourself: the automatic download always fetches the QAD checkpoint.
       FLASH_NEXT_MODEL: /models/${QWEN38_CHECKPOINT:-Qwen3.8-Flash-Next-NVFP4-QAD}
       FLASH_NEXT_GPUS: ${FLASH_NEXT_GPUS:-0,1,2,3}
       # The host KV tier spills to disk; keep it on the cache volume.
       SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR: /root/.cache/hicache_storage
       # PCIe cards without NVLink: SGLANG_CUSTOM_AR_ALLOW_PCIE=1.
       SGLANG_CUSTOM_AR_ALLOW_PCIE: ${SGLANG_CUSTOM_AR_ALLOW_PCIE:-0}
+      FLASH_NEXT_EXTRA_ARGS: ${FLASH_NEXT_EXTRA_ARGS:-}
 
   dsv41:
     <<: *v100
     profiles: [dsv41]
     command: [dsv41]
+    # NUMA placement of the Engram tables and the expert spill (set_mempolicy/mbind),
+    # which Docker's default seccomp profile allows only with this capability.
+    # Without it the server stops at startup.
+    cap_add: [SYS_NICE]
     environment:
       <<: *env
       MODEL_PATH: /models/DeepSeek-V4.1-Flash
@@ -79,6 +100,8 @@ services:
       SGLANG_DSV41_ENGRAM_NUMA_NODE:
       SGLANG_DSV41_EXPERT_SPILL_NUMA_NODES:
       SGLANG_DSV41_CSA2_SESSION_DIR: /root/.cache/csa2-sessions
+      SGLANG_DSV41_DSPARK: ${SGLANG_DSV41_DSPARK:-}
+      SGLANG_DSV41_CONTEXT_LEN: ${SGLANG_DSV41_CONTEXT_LEN:-}
 
   hy4:
     <<: *v100
@@ -88,6 +111,24 @@ services:
       <<: *env
       HY4_MODEL: /models/Hy4-flash-NVFP4
       HY4_GPUS: ${HY4_GPUS:-0,1,2,3,4,5,6,7}
+      HY4_DFLY: ${HY4_DFLY:-}
+      HY4_VISION: ${HY4_VISION:-}
+      HY4_VIDEO_MAX_TOKENS: ${HY4_VIDEO_MAX_TOKENS:-}
+      HY4_EXTRA_ARGS: ${HY4_EXTRA_ARGS:-}
+
+  sensenova:
+    <<: *v100
+    profiles: [sensenova]
+    command: [sensenova]
+    environment:
+      <<: *env
+      SENSENOVA_MODEL: /models/SenseNova-Loop-9B
+      # One copy on the first four GPUs; SENSENOVA_DP=2 or auto for batch jobs.
+      SENSENOVA_DP: ${SENSENOVA_DP:-}
+      SENSENOVA_GPUS: ${SENSENOVA_GPUS:-}
+      SENSENOVA_MAX_RUNNING: ${SENSENOVA_MAX_RUNNING:-}
+      SENSENOVA_TOP_K: ${SENSENOVA_TOP_K:-}
+      SENSENOVA_EXTRA_ARGS: ${SENSENOVA_EXTRA_ARGS:-}
 
   h3:
     <<: *v100

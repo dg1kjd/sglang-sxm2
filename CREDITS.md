@@ -22,4 +22,4 @@ Incorporates work from:
 
 Volta kernels by: [lmdeploy / TurboMind](https://github.com/InternLM/lmdeploy), [marlin_v100](https://github.com/zhinianqin/marlin_v100), [flash-attention-v100](https://github.com/ai-bond/flash-attention-v100), [v100-skinny](https://github.com/dnv2003/v100-skinny) (QPN8 FP8 decode GEMV), [CUTLASS](https://github.com/NVIDIA/cutlass), [FlashInfer](https://github.com/flashinfer-ai/flashinfer) and [TileLang](https://github.com/tile-ai/tilelang).
 
-None of these are redistributed here. The installer fetches them at pinned revisions. See [NOTICE](NOTICE) for licenses.
+The QPN8 decode GEMV is adapted from v100-skinny (MIT) in `python/sglang/kernels/jit/csrc/sm70_fp8_qpn8_decode.cu`. The others are not redistributed here: the installer fetches them at pinned revisions. Older installers also fetched flash-attention-v100; the TileLang attention backend has replaced it. See [NOTICE](NOTICE) for licenses.

@@ -27,6 +27,13 @@ export FLASHINFER_DISABLE_VERSION_CHECK=1
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
 MODEL="${MODEL_PATH:-$HOME/models/DeepSeek-V4.1-Flash}"
+# SGLANG_V100_FETCH_WEIGHTS=1: download the tested checkpoint (scripts/v100_weights.json) when MODEL_PATH
+# does not exist, then stop; the fresh page cache would compete with the load, so drop it before the first start.
+if [[ ! -e "$MODEL" && "${SGLANG_V100_FETCH_WEIGHTS:-0}" == 1 ]]; then
+  python -I "${ROOT}/scripts/fetch_weights_v100.py" dsv41 "$MODEL"
+  echo "serve_dsv41_v100.sh: downloaded. Drop the page cache (sync; echo 1 | sudo tee /proc/sys/vm/drop_caches) and start again." >&2
+  exit 0
+fi
 # Engram tables in host memory, one private row range per rank ("replication":
 # "none"). "per_node" is one shared memfd copy, but each of the TP ranks maps the
 # full table and the OOM killer sums those mappings.
@@ -34,6 +41,11 @@ DSV41_ENGRAM_CONFIG="${DSV41_ENGRAM_CONFIG:-{\"placement\": \"cpu\", \"replicati
 # Engram tables and the expert spill go to the GPUs' NUMA node, found at startup.
 # SGLANG_DSV41_ENGRAM_NUMA_NODE / SGLANG_DSV41_EXPERT_SPILL_NUMA_NODES override.
 export SGLANG_DSV41_ENGRAM_NUMA_SPLIT=1
+# Each rank runs on its GPUs' node's CPUs and prefers that node's memory, but
+# may use the other socket's when it is full. The default (V2) binds memory
+# strictly with numactl: a full node swaps instead, and without the numactl
+# binary nothing is bound at all.
+export SGLANG_NUMA_BIND_V2=0
 # Do not posix_fadvise(DONTNEED) the 476 GiB checkpoint; this array writes
 # swap at ~80 MB/s once page cache is gone.
 export SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE="${SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE:-0}"
@@ -42,7 +54,7 @@ export SGLANG_DSV41_ENGRAM_ZERO="${SGLANG_DSV41_ENGRAM_ZERO:-0}"
 # Overlap. 1 = host gather on a side stream. Default on.
 export SGLANG_DSV41_ENGRAM_OVERLAP="${SGLANG_DSV41_ENGRAM_OVERLAP:-1}"
 # Coarse HBM knob (GiB/rank of routed MXFP4 on host). Default 10 for greedy
-# Tree, 12 when DSPARK=1 (draft slack). Set before this script to override.
+# Tree, 13 when DSPARK=1 (draft slack). Set before this script to override.
 # Do not iterate expert counts in engine code.
 # 10 GiB/rank spill is required to fit 32 GiB HBM on this 8×V100. LRU
 # ensure() is an eager breakable-CUDA-graph node; decode graphs stay on.
@@ -85,15 +97,14 @@ export NCCL_MAX_NCHANNELS="${NCCL_MAX_NCHANNELS:-4}"
 export NCCL_ALGO="${NCCL_ALGO:-allreduce:tree}"
 export SGLANG_DSV41_HIER_AR="${SGLANG_DSV41_HIER_AR:-0}"
 export SGLANG_DSV41_HIER_AR_CA="${SGLANG_DSV41_HIER_AR_CA:-0}"
-# DSpark. Default on: best measured TG on this 8×V100 box (coding
-# ~8 tok/s, α~5.9). The ≥15 tok/s line is not met. DSPARK=1 sets landing
+# DSpark. Default on: best measured decode on 8×V100 (coding 14.4 tok/s,
+# 5.9 tokens per step, 2026-11-30). DSPARK=1 sets landing
 # 36, spill 13 (12 left 8 MiB short of Engram's 300 MiB 8k unpack),
 # Markov BF16 off, and the speculative CLI flags. Keep
 # max-running-requests at 1 (the DSpark hook would otherwise become 48).
 # Set SGLANG_DSV41_DSPARK=0 to restore greedy Tree.
 export SGLANG_DSV41_DSPARK="${SGLANG_DSV41_DSPARK:-1}"
 export SGLANG_DSPARK_OPT_MARKOV_W2_BF16="${SGLANG_DSPARK_OPT_MARKOV_W2_BF16:-0}"
-export SGLANG_DSPARK_FAST_KERNEL="${SGLANG_DSPARK_FAST_KERNEL:-1}"
 SPEC_FLAGS=()
 if [[ "${SGLANG_DSV41_DSPARK}" == "1" ]]; then
   export SGLANG_DSV41_SPILL_LANDING="${SGLANG_DSV41_SPILL_LANDING:-36}"
@@ -158,10 +169,10 @@ fi
 # conversation, drops the pin and prefills from 0. /health does not.
 GRAPH_FLAGS+=(--disable-radix-cache)
 export SGLANG_DSV41_STICKY_LAST_SEQ="${SGLANG_DSV41_STICKY_LAST_SEQ:-1}"
-# N open conversations on SSD. One image stays on the GPU. Unset the dir
-# to keep the single resident pin only. Not on tmpfs: a full image is
+# N open conversations on SSD. One image stays on the GPU. Set the dir
+# empty to keep the single resident pin only. Not on tmpfs: a full image is
 # ~225 MiB per rank.
-export SGLANG_DSV41_CSA2_SESSION_DIR="${SGLANG_DSV41_CSA2_SESSION_DIR:-$HOME/work/csa2-sessions}"
+export SGLANG_DSV41_CSA2_SESSION_DIR="${SGLANG_DSV41_CSA2_SESSION_DIR-$HOME/.cache/sglang/csa2-sessions}"
 export SGLANG_DSV41_CSA2_SESSION_KEEP="${SGLANG_DSV41_CSA2_SESSION_KEEP:-4}"
 
 # Optional Nsight wrap. Capture starts at cudaProfilerStart (HTTP /start_profile

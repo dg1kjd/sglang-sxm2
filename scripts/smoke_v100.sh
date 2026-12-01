@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Validate an already-built SGLang-V100 environment and warm lazy sampling JIT.
+# Validate an already-built SGLang-V100 environment, and build FlashInfer's
+# sampling module where the serve scripts will look for it.
 
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
   printf '[smoke_v100] Do not source this file; run: bash %q\n' \
@@ -9,8 +10,15 @@ fi
 
 set -Eeuo pipefail
 
+# Same lookup as the serve scripts (SGLANG_V100_VENV, default ~/sglang-v100-venv,
+# then the active venv), plus the conda env sglang-v100 of older installs.
+VENV="${SGLANG_V100_VENV:-$HOME/sglang-v100-venv}"
 if [[ -n "${SGLANG_V100_PYTHON:-}" ]] && [[ -x "$SGLANG_V100_PYTHON" ]]; then
   PYTHON="$SGLANG_V100_PYTHON"
+elif [[ -x "$VENV/bin/python" ]]; then
+  PYTHON="$VENV/bin/python"
+elif [[ -n "${VIRTUAL_ENV:-}" ]] && [[ -x "$VIRTUAL_ENV/bin/python" ]]; then
+  PYTHON="$VIRTUAL_ENV/bin/python"
 elif [[ -x "$HOME/miniconda3/envs/sglang-v100/bin/python" ]]; then
   PYTHON="$HOME/miniconda3/envs/sglang-v100/bin/python"
 elif [[ "${CONDA_DEFAULT_ENV:-}" == "sglang-v100" ]] && \
@@ -21,6 +29,20 @@ else
   exit 1
 fi
 
+# The serve scripts' CUDA and compiler settings. FlashInfer rebuilds a module
+# whenever its compile command changes, so the sampling build below is only
+# reused by the first serve when it was compiled the same way.
+export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+export PATH="$(dirname "$PYTHON"):$CUDA_HOME/bin:$PATH"
+for _v in 14 13 12; do
+  if [[ -x "/usr/bin/g++-$_v" ]] && ls /usr/libexec/gcc/*/$_v/cc1plus >/dev/null 2>&1; then
+    export CC="/usr/bin/gcc-$_v" CXX="/usr/bin/g++-$_v" CUDAHOSTCXX="/usr/bin/g++-$_v"
+    export NVCC_PREPEND_FLAGS="-ccbin /usr/bin/g++-$_v"
+    break
+  fi
+done
+export TORCH_CUDA_ARCH_LIST=7.0
+
 CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}" \
   "$PYTHON" - <<'PY'
 import glob
@@ -28,6 +50,9 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+# First: importing sglang points FlashInfer's JIT cache at the engine's
+# (SGLANG_CACHE_DIR), which FlashInfer fixes when it is imported.
+import sglang  # noqa: F401  # isort: skip
 import torch
 import flashinfer.sampling as flashinfer_sampling
 import sgl_kernel

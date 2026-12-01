@@ -1997,8 +1997,8 @@ def _set_envs_and_config(server_args: ServerArgs):
     # Set ulimit
     set_ulimit()
 
-    # Check flashinfer / sglang-kernel versions. V100 is pinned to
-    # sglang-kernel 0.4.6.post1 (CUDA 12.8); upstream now requires 0.4.7.
+    # Check flashinfer / sglang-kernel versions. SM70 skips the sglang-kernel
+    # check: V100 installs build that package from python/sglang/kernels/aot.
     skip_kernel_pkg = get_bool_env_var("SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK")
     skip_sgl_kernel_on_sm70 = False
     if _is_cuda and torch.cuda.is_available():

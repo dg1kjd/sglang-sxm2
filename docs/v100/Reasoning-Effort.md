@@ -1,7 +1,9 @@
 # Reasoning effort
 
-All four language models were trained to read a reasoning-effort hint in the
-prompt. The server writes that hint into the prompt and does nothing else. It
+GLM-5.3-Flash, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash and Hy4-flash were
+trained to read a reasoning-effort hint in the prompt. SenseNova-Loop-9B's
+template has no effort levels, only thinking on or off
+([its page](SenseNova-Loop-9B.md)). The server writes that hint into the prompt and does nothing else. It
 never cuts the thinking short. `max_tokens` is the only hard limit, and
 Anthropic `thinking.budget_tokens` is accepted but not enforced.
 
@@ -18,7 +20,7 @@ effort setting sends).
 | `xhigh` | Max | xhigh | 75 | max |
 | `max` | Max | xhigh | 100 | max |
 | float in [0, 0.99] | Max | rejected (HTTP 400) | value × 100 | rejected (HTTP 400) |
-| `minimal` | Low | rejected (HTTP 400) | 75 | high |
+| `minimal` | Low | low | 75 | high |
 | `none` | Max | thinking off | thinking off | thinking off |
 
 What reaches the model:

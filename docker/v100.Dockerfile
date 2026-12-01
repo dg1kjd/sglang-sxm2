@@ -1,8 +1,9 @@
 # syntax=docker/dockerfile:1.7
 
 # sglang-sxm2 image for NVIDIA V100 (Volta, SM70). Serves GLM-5.3-Flash,
-# Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash and MiniMax-H3 through the same
-# scripts as a host install; see docker/v100-compose.yaml for the usage.
+# Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, Hy4-flash, SenseNova-Loop-9B and
+# MiniMax-H3 through the same scripts as a host install; see
+# docker/v100-compose.yaml for the usage.
 # Expensive native builds are separate layers, so a later validation failure
 # never invalidates completed FlashInfer, sglang-kernel, or Marlin compilation.
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS base
@@ -111,10 +112,8 @@ RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
 RUN git clone --depth 1 --branch v4.2.1 \
       https://github.com/NVIDIA/cutlass.git /opt/cutlass
 COPY scripts/setup_v100_marlin.sh /opt/sglang/scripts/setup_v100_marlin.sh
-COPY patches/marlin-v100-qwen-sm70-tuning.patch \
-      /opt/sglang/patches/marlin-v100-qwen-sm70-tuning.patch
-COPY patches/marlin-v100-qwen38-nvfp4-tuning.patch \
-      /opt/sglang/patches/marlin-v100-qwen38-nvfp4-tuning.patch
+# All marlin_v100 patches: setup_v100_marlin.sh applies each one it lists.
+COPY patches/marlin-v100-*.patch /opt/sglang/patches/
 RUN --mount=type=cache,target=/opt/deps/marlin-v100,sharing=locked \
     export CUTLASS_DIR=/opt/cutlass \
     && export MARLIN_V100_REPO=/opt/deps/marlin-v100 \
@@ -197,6 +196,12 @@ PY
 
 FROM base AS runtime
 
+# Built at the first start, not here: the HiCache hash extension (Qwen's disk
+# tier) compiles against OpenSSL. install_v100.sh installs the same package.
+RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends libssl-dev
+
 # Model-specific settings live in the serve scripts, as on a host install.
 ENV HF_HOME=/root/.cache/huggingface \
     FLASHINFER_WORKSPACE_BASE=/root/sglang-v100-jit \
@@ -210,14 +215,16 @@ COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /opt/deps/flashinfer-sm70 /opt/deps/flashinfer-sm70
 COPY --from=builder /opt/sglang/python /opt/sglang/python
 COPY scripts/smoke_v100.sh \
-     scripts/serve_glm53_flash_nvfp4_v100.sh \
-     scripts/serve_qwen38_flash_next_nvfp4_v100.sh \
-     scripts/serve_dsv41_v100.sh \
+     scripts/serve_*_v100.sh \
      scripts/dsv41_flash_cold_set_ep8.json \
-     scripts/serve_minimax_h3_v100.sh \
+     scripts/fetch_weights_v100.py \
+     scripts/v100_weights.json \
      /opt/sglang/scripts/
 COPY docker/v100-entrypoint.sh /usr/local/bin/v100-entrypoint
-RUN chmod +x /opt/sglang/scripts/*.sh /usr/local/bin/v100-entrypoint
+# Fails the build when the entrypoint names a script the image lacks.
+RUN chmod +x /opt/sglang/scripts/*.sh /usr/local/bin/v100-entrypoint \
+    && grep -oE 'scripts/[A-Za-z0-9_.]+[.]sh' /usr/local/bin/v100-entrypoint | sort -u \
+       | while read -r s; do test -f "/opt/sglang/$s" || { echo "missing $s" >&2; exit 1; }; done
 
 WORKDIR /opt/sglang
 # Language models on 11435, MiniMax-H3 on 30010.
