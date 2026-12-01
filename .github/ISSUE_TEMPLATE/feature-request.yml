@@ -1,0 +1,16 @@
+name: Feature or model request
+description: A feature, a model, or a hardware setup you would like this engine to support.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you would like
+      description: The feature or model (with a link to its weights, if it is a model).
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: What you would use it for
+      description: Your use case, and the hardware you would run it on (number of V100s, 16 or 32 GB, SXM2 or PCIe, host RAM).

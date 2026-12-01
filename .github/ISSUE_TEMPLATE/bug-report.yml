@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in the V100 engine is wrong, slow, or crashes.
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This repository covers the Volta path: the serve scripts, the V100 kernels, the models listed in the README, the installer and the Docker images.
+        A bug that also shows up with upstream SGLang on other GPUs belongs upstream: https://github.com/sgl-project/sglang/issues
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and weights
+      description: Model name and the checkpoint you serve (repository and revision, or "as pinned in scripts/v100_weights.json").
+    validations:
+      required: true
+  - type: textarea
+    id: launch
+    attributes:
+      label: How you started the engine
+      description: Serve script or Docker service, plus every environment variable or extra flag you set.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction
+      description: The smallest request or client steps that show the problem (curl, Claude Code session, benchmark command).
+  - type: textarea
+    id: logs
+    attributes:
+      label: Server log
+      description: The relevant part of the server log, with the full traceback if there is one.
+      render: text
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: |
+        Commit (`git rev-parse --short HEAD`) or Docker image, and how you installed (installer, manual, Docker).
+        GPUs: how many, SXM2 or PCIe, and `nvidia-smi topo -m` if the problem involves several GPUs.
+        NVIDIA driver, CUDA version, host RAM, operating system.
+    validations:
+      required: true
