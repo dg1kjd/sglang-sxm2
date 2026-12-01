@@ -66,24 +66,24 @@ def _build(
         return build_fixture(cfg, mamba_cache_chunk_size=4)
 
 
-def _running_req(cache, allocator, pool, up_to, prompt=PROMPT):
+def _running_req(cache, allocator, pool, up_to):
     req = Req(
         rid="running",
         origin_input_text="",
-        origin_input_ids=array("q", prompt),
+        origin_input_ids=array("q", PROMPT),
         sampling_params=SamplingParams(temperature=0, max_new_tokens=1),
     )
     acquire_rows(pool, pool.state, [req])
     req.output_ids = array("q")
     req.refresh_fill_ids()
-    req.kv.kv_committed_len = len(prompt)
-    req.kv.kv_allocated_len = len(prompt)
+    req.kv.kv_committed_len = len(PROMPT)
+    req.kv.kv_allocated_len = len(PROMPT)
     req.kv.cache_protected_len = 0
     if cache.enable_mamba_extra_buffer:
         req.kv.mamba_last_track_seqlen = up_to
     pool.write(
-        (req.kv.req_pool_idx, slice(0, len(prompt))),
-        allocator.alloc(len(prompt)),
+        (req.kv.req_pool_idx, slice(0, len(PROMPT))),
+        allocator.alloc(len(PROMPT)),
     )
     req.last_node = cache.root_node_handle()
     req.lock = None
@@ -142,8 +142,6 @@ class TestRequestEndCheckpoints(CustomTestCase):
         cache, allocator, pool = _build(2)
         req = _running_req(cache, allocator, pool, up_to=8)
         free_slots = pool.mamba_allocator.available_size()
-        mamba = cache.components[ComponentType.MAMBA]
-        self.assertFalse(mamba.checkpoint_takes_state_slot(req))
         cache.checkpoint(req, up_to=8)
         self.assertEqual(_cached_len(cache, PROMPT), 0)
         self.assertEqual(req.kv.mamba_last_track_seqlen, 8)
@@ -167,10 +165,7 @@ class TestRequestEndCheckpoints(CustomTestCase):
                     cache, allocator, pool = _build(
                         2, page_size=1, enable_mamba_extra_buffer=extra_buffer
                     )
-                    # The prompt runs past 16, so only the branch can publish.
-                    req = _running_req(
-                        cache, allocator, pool, up_to=8, prompt=list(range(1, 25))
-                    )
+                    req = _running_req(cache, allocator, pool, up_to=8)
                     req.mamba_branching_seqlen = branching_seqlen
                     if not extra_buffer:
                         self.assertIsNone(req.kv.mamba_last_track_seqlen)
@@ -182,27 +177,80 @@ class TestRequestEndCheckpoints(CustomTestCase):
                     cache.unlock(req.lock)
                     cache.sanity_check()
 
-    def test_level2_publishes_complete_prompt(self):
-        """REGRESSION: the next turn of an agent loop resumes at the prompt end,
-        not inside the reply, which the client sends back rewritten. Outside PD
-        the finish used to be the only publish, and decode had overwritten the
-        prompt-end state by then: the next turn resumed two turns back."""
-        for mode in ("null", "prefill"):
-            with self.subTest(disaggregation_mode=mode):
-                cache, allocator, pool = _build(2)
-                with get_disagg().override(disaggregation_mode=mode):
-                    partial = _running_req(cache, allocator, pool, up_to=8)
-                    cache.checkpoint(partial, up_to=8)
-                    self.assertEqual(_cached_len(cache, PROMPT), 0)
+    def test_level2_publishes_complete_prompt_on_prefill_worker(self):
+        cache, allocator, pool = _build(2)
+        with get_disagg().override(disaggregation_mode="prefill"):
+            partial = _running_req(cache, allocator, pool, up_to=8)
+            cache.checkpoint(partial, up_to=8)
+            self.assertEqual(_cached_len(cache, PROMPT), 0)
 
-                    req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
-                    mamba = cache.components[ComponentType.MAMBA]
-                    self.assertTrue(mamba.checkpoint_takes_state_slot(req))
-                    cache.checkpoint(req, up_to=len(PROMPT))
-                self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
-                self.assertIsNone(req.kv.mamba_last_track_seqlen)
-                cache.unlock(req.lock)
-                cache.sanity_check()
+            req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+            cache.checkpoint(req, up_to=len(PROMPT))
+        self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
+    def test_level2_publishes_the_prompt_end(self):
+        """The next turn of a chat diverges where this prompt ends whenever the
+        template does not replay the generated turn."""
+        cache, allocator, pool = _build(2)
+        partial = _running_req(cache, allocator, pool, up_to=8)
+        cache.checkpoint(partial, up_to=8)
+        self.assertEqual(_cached_len(cache, PROMPT), 0)
+
+        req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+        cache.checkpoint(req, up_to=len(PROMPT))
+        self.assertEqual(_cached_len(cache, PROMPT), len(PROMPT))
+        self.assertIsNone(req.kv.mamba_last_track_seqlen)
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
+    def test_level2_defers_a_decode_checkpoint(self):
+        cache, allocator, pool = _build(2)
+        req = _running_req(cache, allocator, pool, up_to=len(PROMPT))
+        req.output_ids = array("q", range(100, 108))
+        req.refresh_fill_ids()
+        req.kv.mamba_last_track_seqlen = len(PROMPT) + 4
+        cache.checkpoint(req, up_to=len(PROMPT) + 8)
+        self.assertEqual(_cached_len(cache, PROMPT), 0)
+        self.assertEqual(req.kv.mamba_last_track_seqlen, len(PROMPT) + 4)
+        cache.sanity_check()
+
+    def test_level2_reuses_the_checkpoint_before_a_grid_aligned_prompt_end(self):
+        """Changing a grid-aligned prompt's last token still reuses its prefix."""
+        cache, allocator, pool = _build(2)
+        req = _running_req(cache, allocator, pool, up_to=12)
+        cache.checkpoint(req, up_to=len(PROMPT))
+        follow_up = PROMPT[:-1] + [100]
+        self.assertEqual(_cached_len(cache, follow_up), 12)
+        self.assertIsNone(req.kv.mamba_last_track_seqlen)
+        cache.unlock(req.lock)
+        cache.sanity_check()
+
+    def test_single_grid_tail_reuses_the_previous_chunks_checkpoint(self):
+        """A final one-grid prefill chunk must not discard the resumable state."""
+        cache, allocator, pool = _build(2)
+        req = _running_req(cache, allocator, pool, up_to=12)
+        req.kv.mamba_last_track_seqlen = None
+        batch = ScheduleBatch(reqs=[req])
+        batch.tree_cache = cache
+        batch.req_to_token_pool = pool
+        batch.token_to_kv_pool_allocator = allocator
+        batch.model_config = SimpleNamespace(
+            hf_text_config=SimpleNamespace(mamba_chunk_size=4)
+        )
+        req.prefix_len = 0
+        batch._mamba_radix_cache_v2_req_prepare_for_extend(req)
+        cache.checkpoint(req, up_to=12)
+        self.assertEqual(_cached_len(cache, PROMPT), 0)
+        req.prefix_len = 12
+        req.extend_end = len(PROMPT)
+        batch._mamba_radix_cache_v2_req_prepare_for_extend(req)
+        cache.checkpoint(req, up_to=len(PROMPT))
+        self.assertEqual(_cached_len(cache, PROMPT[:-1] + [100]), 12)
+        self.assertIsNone(req.kv.mamba_last_track_seqlen)
+        cache.unlock(req.lock)
+        cache.sanity_check()
 
     def test_level2_keeps_every_chunk_with_sliding_window(self):
         cache, allocator, pool = _build(
@@ -320,8 +368,8 @@ class _SpecRequest:
 
     def prefill(self):
         """Track the prompt's aligned end as ScheduleBatch's extend does, then cache
-        the request as the prefill result does: a complete prompt donates its
-        state at both levels."""
+        the request as the prefill result does: level 3 donates the state, level 2
+        keeps it in the request."""
         req = self.req
         boundary = len(self.prompt) // SPEC_GRID * SPEC_GRID
         position = req.kv.mamba_next_track_idx
@@ -453,11 +501,10 @@ def _spec_request_states(level, strategy, overlap, prompt_len, accept_lens, stop
 
 
 class TestSpecDecodeRequestEndState(CustomTestCase):
-    """The prompt's checkpoint goes to the tree when the prefill completes, the
-    verifies track decode boundaries after it, and a stop inside a verify's
-    accepted run finishes the request mid-run. A state the tree keeps under one
-    length but written at another resumes the next turn from the wrong state,
-    with no error."""
+    """Level 2 keeps each decode checkpoint in the request through every verify
+    until it finishes, and a stop inside a verify's accepted run finishes it
+    mid-run. A state the tree keeps under one length but written at another
+    resumes the next turn from the wrong state, with no error."""
 
     def test_every_kept_state_holds_its_key(self):
         for level, strategy, overlap in SPEC_CONFIGS:
@@ -482,9 +529,9 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
                 self.assertEqual(states, [(8, 8)])
 
     def test_level2_finish_adds_the_latest_decode_state(self):
-        # The prefill published the prompt's state at 8, where a next turn
-        # resumes; the second verify runs 15 -> 19 past 16 and the finish adds
-        # that state. The request's lock on 8 keeps it from the path cap.
+        # The prefill published the prompt's state at 8; the second verify runs
+        # 15 -> 19 past 16 and the finish adds that state. The prompt's stays for
+        # a next turn that does not replay the answer.
         for strategy in ("extra_buffer", "extra_buffer_lazy"):
             with self.subTest(strategy=strategy):
                 states = _spec_request_states(2, strategy, True, 11, (4, 4, 1), 0)
@@ -504,7 +551,7 @@ class TestSpecDecodeRequestEndState(CustomTestCase):
 
     def test_level2_stop_before_the_crossing_falls_back_to_the_prompt_state(self):
         # The second verify runs 13 -> 17 past 16, but the stop at its first token
-        # leaves a 15-token key: the path keeps only the prompt's state at 8.
+        # leaves a 15-token key: the finish keeps the prompt's state at 8.
         states = _spec_request_states(2, "extra_buffer", True, 11, (2, 4), 0)
         self.assertEqual(states, [(8, 8)])
 

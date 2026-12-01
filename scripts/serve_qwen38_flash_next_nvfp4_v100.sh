@@ -114,15 +114,19 @@ export SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE="${SGLANG_HICACHE_FILE_BACKEND
 # fix changes what a correct page holds, raise HICACHE_PAGE_EPOCH.
 #   2 (2026-11): QSA pending-ring fix. With MTP on, earlier trees could store
 #     wrong compressed index keys for decoded tokens.
+#   3 (2026-12): the removal missed the page names SGLang has used since 2026-11,
+#     so pages from other weights or an older epoch could stay. Removes them once.
 SERVED_NAME=qwen38next-nvfp4
-HICACHE_PAGE_EPOCH=2
+HICACHE_PAGE_EPOCH=3
 _weights_id=$(cat "$MODEL/config.json" "$MODEL"/*.safetensors.index.json 2>/dev/null | sha256sum | cut -c1-16)
 _page_mark="$HICACHE_PAGE_EPOCH weights $_weights_id"
 _page_dir="$SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR"
 _epoch_file="$_page_dir/.$SERVED_NAME.page-epoch"
 mkdir -p "$_page_dir"
 if [[ "$(cat "$_epoch_file" 2>/dev/null || true)" != "$_page_mark" ]]; then
-  _removed=$(find "$_page_dir" -maxdepth 1 -type f -name "*_${SERVED_NAME}_*.bin" -print -delete | wc -l)
+  # Page files end in _<served name>_<rank>_<tp size>.bin, and since SGLang added the
+  # KV dtype to the key (2026-11) in _<served name>-dtype_<dtype>_<rank>_<tp size>.bin.
+  _removed=$(find "$_page_dir" -maxdepth 1 -type f \( -name "*_${SERVED_NAME}_*.bin" -o -name "*_${SERVED_NAME}-*.bin" \) -print -delete | wc -l)
   (( _removed == 0 )) || echo "HiCache file tier: removed $_removed files written under another page epoch or other weights from $_page_dir" >&2
   echo "$_page_mark" > "$_epoch_file"
 fi

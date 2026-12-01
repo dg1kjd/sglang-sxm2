@@ -50,7 +50,7 @@ from sglang.srt.mem_cache.unified_cache.components.base import (
 from sglang.srt.mem_cache.unified_cache.unified_tree_core_interface import (
     BaseEvictionResult,
 )
-from sglang.srt.runtime_context import get_exec
+from sglang.srt.runtime_context import get_disagg, get_exec
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import Req
@@ -962,12 +962,9 @@ class MambaComponent(TreeComponent):
         self, req: Req, token_ids_len: int, checkpoint_len: int
     ) -> bool:
         """Below checkpoint level 3 a running request publishes a state only at
-        its branching point or once its prompt is complete. The prompt end is
-        where the next turn of a chat or agent loop resumes; the request-end
-        state can lie inside a reply the client does not send back verbatim,
-        and decode overwrites the prompt-end state at its second tracking
-        boundary. A sliding-window tree keeps every chunk: prefill frees window
-        rows only behind a checkpoint the tree takes."""
+        its branching point or once its prompt is complete. A sliding-window
+        tree keeps every chunk: prefill frees window rows only behind a
+        checkpoint the tree takes."""
         if self.checkpoints_level >= 3 or self.cache.is_swa_enabled:
             return False
         # TODO: Publish streaming sessions' first-prompt FULL KV when KV-only
@@ -976,7 +973,16 @@ class MambaComponent(TreeComponent):
         branching_seqlen = req.mamba_branching_seqlen
         if branching_seqlen is not None and checkpoint_len == branching_seqlen:
             return False
-        return token_ids_len < len(req.origin_input_ids)
+        prompt_len = len(req.origin_input_ids)
+        if token_ids_len < prompt_len:
+            return True
+        if get_disagg().disaggregation_mode == "prefill":
+            return False
+        # The prompt's last checkpoint: a chat template that does not replay the
+        # generated turn makes the next prompt diverge at the end of this one,
+        # before any decode checkpoint. A grid-aligned prompt can keep its
+        # checkpoint one grid step earlier (prepare_for_extend).
+        return not 0 <= prompt_len - checkpoint_len <= self.mamba_checkpoint_grid
 
     def prepare_for_caching_req(
         self,
