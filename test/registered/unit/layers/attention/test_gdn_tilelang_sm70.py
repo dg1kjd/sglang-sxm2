@@ -67,10 +67,10 @@ def _reference(
     initial_state,
     state_indices,
 ):
-    from sglang.srt.layers.attention.fla.fused_gdn_gating import (
+    from sglang.kernels.ops.attention.linear.fused_gdn_gating import (
         fused_gdn_gating,
     )
-    from sglang.srt.layers.attention.fla.fused_recurrent import (
+    from sglang.kernels.ops.attention.fla.fused_recurrent import (
         fused_recurrent_gated_delta_rule,
     )
 
@@ -168,10 +168,10 @@ def test_tilelang_packed_gdn_matches_recurrent_reference(
 
 def test_tilelang_recurrent_gdn_writes_chunk_entry_checkpoints():
     pytest.importorskip("tilelang")
-    from sglang.srt.layers.attention.fla.fused_gdn_gating import (
+    from sglang.kernels.ops.attention.linear.fused_gdn_gating import (
         fused_gdn_gating,
     )
-    from sglang.srt.layers.attention.fla.fused_recurrent import (
+    from sglang.kernels.ops.attention.fla.fused_recurrent import (
         fused_recurrent_gated_delta_rule,
     )
     from sglang.srt.layers.attention.linear.kernels.gdn_chunked_tilelang import (

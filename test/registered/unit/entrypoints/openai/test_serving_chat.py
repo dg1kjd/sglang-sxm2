@@ -4368,15 +4368,17 @@ class ServingChatTestCase(CustomTestCase):
                     self.assertIsNone(assistant.reasoning_content)
                     self.assertIn("Consider the question.", assistant.content[0].text)
 
-    def test_hunyuan_messages_thinking_replay(self):
-        """Hunyuan templates frame the think block around content themselves.
-
-        Wrapping the history into content would render an empty think block
-        from the template followed by the wrapped one.
-        """
+    def test_template_reasoning_content_messages_thinking_replay(self):
+        """Prior thinking goes to reasoning_content for any detector whose
+        template reads it; wrapped into content, Qwen3.8 got an empty think
+        block before it and GLM a stray newline."""
         from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
         from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
-        from sglang.srt.parser.reasoning_parser import HunyuanDetector
+        from sglang.srt.parser.reasoning_parser import (
+            Glm45Detector,
+            HunyuanDetector,
+            Qwen3Detector,
+        )
 
         request = AnthropicMessagesRequest(
             model="x",
@@ -4405,13 +4407,21 @@ class ServingChatTestCase(CustomTestCase):
             ],
         )
         reads = "{{ messages[1].reasoning_content }}"
-        for template, native in ((reads, True), ("{{ messages[1].content }}", False)):
-            with self.subTest(native=native):
+        cases = [
+            (detector, template, native)
+            for detector in (HunyuanDetector, Qwen3Detector, Glm45Detector)
+            for template, native in (
+                (reads, True),
+                ("{{ messages[1].content }}", False),
+            )
+        ]
+        for detector, template, native in cases:
+            with self.subTest(detector=detector.__name__, native=native):
                 self.tm.tokenizer.chat_template = template
                 self.template_manager.chat_template_name = None
                 chat = OpenAIServingChat(self.tm, self.template_manager)
                 chat.chat_encoding_spec = None
-                chat._reasoning_detector = HunyuanDetector()
+                chat._reasoning_detector = detector()
                 converted = AnthropicServing(chat)._convert_to_chat_completion_request(
                     request
                 )

@@ -11,14 +11,13 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import unittest
-from types import SimpleNamespace
 from unittest.mock import patch
 
 from PIL import Image
 
 from sglang.srt.environ import envs
 from sglang.srt.multimodal.modality import Modality
-from sglang.srt.multimodal.processors import base_processor
+from sglang.srt.multimodal import multimodal_processor_mixin, serving_preprocessing
 from sglang.srt.multimodal.processors.base_processor import BaseMultimodalProcessor
 from sglang.test.test_utils import CustomTestCase
 
@@ -35,7 +34,9 @@ class TestForceCpuImagePreprocessing(CustomTestCase):
         image = Image.new("RGB", (8, 8))
         with (
             patch.object(
-                base_processor, "load_image", return_value=(image, image.size)
+                multimodal_processor_mixin,
+                "load_image",
+                return_value=(image, image.size),
             ) as loader,
             envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.override(force_cpu),
         ):
@@ -51,13 +52,13 @@ class TestForceCpuImagePreprocessing(CustomTestCase):
         self.assertTrue(self._decode_flag(False))
 
     def test_switch_puts_fast_image_processor_on_cpu(self):
-        processor = object.__new__(_GpuDecodeProcessor)
-        processor.server_args = SimpleNamespace(base_gpu_id=3)
         with (
-            patch.object(base_processor, "_is_cpu", False),
+            patch.object(serving_preprocessing, "_is_cpu", False),
             envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.override(True),
         ):
-            device = processor._fast_image_processor_device(object())
+            device = serving_preprocessing.fast_image_processor_device(
+                object(), base_gpu_id=3, rl_on_policy_target=None
+            )
         self.assertEqual(device, "cpu")
 
 

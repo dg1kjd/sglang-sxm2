@@ -2065,6 +2065,7 @@ class TestChatStreamDisconnect(CustomTestCase):
         from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 
         tm.config_value = Mock(return_value=None)
+        tm.preferred_sampling_params = None
         tm.model_config = Mock(is_multimodal=False)
         tm.model_config.get_default_sampling_params.return_value = {}
         tm.model_config.hf_config = Mock(architectures=["LlamaForCausalLM"])

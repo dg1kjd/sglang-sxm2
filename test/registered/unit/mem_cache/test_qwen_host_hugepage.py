@@ -163,11 +163,15 @@ class TestHugepageFallback(CustomTestCase):
                 "sglang.srt.models.qwen4_exp_ple_table.try_alloc_pinned_1g_hugepage",
                 return_value=None,
             ),
-            mock.patch.object(torch, "empty", return_value=ordinary) as empty,
+            mock.patch.object(torch.version, "cuda", "12.8"),
+            mock.patch(
+                "sglang.srt.models.qwen4_exp_ple_table._alloc_cuda_host_table",
+                return_value=ordinary,
+            ) as exact_pin,
         ):
             got = allocate_ple_host_table((8, 8), torch.bfloat16, "pinned")
         self.assertIs(got, ordinary)
-        self.assertTrue(empty.call_args.kwargs["pin_memory"])
+        exact_pin.assert_called_once_with((8, 8), torch.bfloat16)
 
     def test_parameter_keeps_hugepage_tensor_registered(self):
         host = torch.empty((4, 4), dtype=torch.bfloat16)

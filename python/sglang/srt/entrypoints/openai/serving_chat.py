@@ -124,7 +124,6 @@ from sglang.srt.parser.jinja_template_utils import (
 )
 from sglang.srt.parser.python_chat_template import render_chat_segments
 from sglang.srt.parser.reasoning_parser import (
-    HunyuanDetector,
     IQuestQ1ReasoningDetector,
     ReasoningParser,
 )
@@ -3495,14 +3494,12 @@ class OpenAIServingChat(OpenAIServingBase):
         rather than via :meth:`wrap_reasoning_history`; see
         :func:`chat_encoding.spec_owns_reasoning_history` for why.
         """
-        # Hunyuan templates put the think block around content themselves; wrapped
-        # history would follow an empty think block the template adds.
+        # A template that reads reasoning_content frames the think block itself;
+        # history wrapped into content renders unlike what the model wrote (Qwen3.8,
+        # Hunyuan: an empty think block first; GLM: a newline before </think>),
+        # which also ends the prefix cache match at that turn.
         return chat_encoding.spec_owns_reasoning_history(self.chat_encoding_spec) or (
-            isinstance(
-                self._reasoning_detector,
-                (ResponseTemplateReasoningDetector, HunyuanDetector),
-            )
-            and self.template_manager.chat_template_name is None
+            self.template_manager.chat_template_name is None
             and self._template_reads_reasoning_content
         )
 

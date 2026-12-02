@@ -35,6 +35,7 @@ GATE_WITHOUT_COUNT = frozenset(
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen4ExpForCausalLMMTP",
         "Qwen4ExpForConditionalGeneration",
+        "SenseNovaLoopForConditionalGeneration",
     }
 )
 

@@ -9,7 +9,7 @@ import torch
 from sglang.srt.configs.linear_attn_model_registry import get_linear_attn_config
 from sglang.srt.configs.model_config import is_multimodal_model
 from sglang.srt.configs.sensenova_loop import SenseNovaLoopConfig
-from sglang.srt.layers.rotary_embedding.mrope_rope_index import get_rope_index
+from sglang.srt.multimodal.mrope_rope_index import get_rope_index
 from sglang.srt.hf_transformers import get_config
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase

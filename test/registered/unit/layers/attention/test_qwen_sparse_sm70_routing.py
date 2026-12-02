@@ -186,9 +186,13 @@ def test_dense_prefill_retains_mtp_seed_indices(monkeypatch, capture, compressed
     monkeypatch.setattr(
         qwen_sparse_attn_backend, "use_sm70_qsa_dense_prefill", lambda *args: True
     )
+    monkeypatch.setattr(qwen4_exp, "_shards_rows_over_cp", lambda forward_batch: False)
     layer = SimpleNamespace(indexer=RecordingIndexer(), layer_id=2)
-    output = qwen4_exp.Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices(
-        layer, torch.zeros((3, 2560)), torch.arange(3), SimpleNamespace()
+    output = qwen4_exp.Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager(
+        layer,
+        hidden_states=torch.zeros((3, 2560)),
+        positions=torch.arange(3),
+        forward_batch=SimpleNamespace(),
     )
     assert calls == [compressed and not capture]
     if capture:
