@@ -64,6 +64,18 @@ def renorm_deterministic() -> bool:
     return parallel.tp_size > 1
 
 
+def top_k_renorm_may_differ_across_ranks() -> bool:
+    """Ranks that share a batch need equal top-k renorm results, but this
+    flashinfer has no deterministic top-k (before 0.7.x), so the fallback kernel's
+    sums can differ in the last bits between ranks and between calls. The sampler
+    then syncs the token ids of batches that pick through it (min-p)."""
+    return (
+        _flashinfer_sampling is not None
+        and not _FI_TOP_K_DETERMINISTIC
+        and renorm_deterministic()
+    )
+
+
 def _top_p_renorm_prob(
     probs: torch.Tensor,
     top_p: Union[torch.Tensor, float],

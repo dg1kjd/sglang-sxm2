@@ -38,6 +38,7 @@ from sglang.srt.utils.device import (
 
 if is_cuda():
     from sglang.srt.layers.sampling_renorm import (
+        top_k_renorm_may_differ_across_ranks,
         top_k_renorm_prob,
         top_p_renorm_prob,
     )
@@ -50,6 +51,12 @@ if is_cuda():
     top_k_top_p_sampling_from_probs = LazyImport(
         "flashinfer.sampling", "top_k_top_p_sampling_from_probs"
     )
+else:
+
+    def top_k_renorm_may_differ_across_ranks() -> bool:
+        # Only CUDA's flashinfer top-k renorm can lack a deterministic mode.
+        return False
+
 
 if is_musa() or is_xpu():
     from sgl_kernel import (
@@ -332,7 +339,7 @@ class Sampler(nn.Module):
                 )
             else:
                 assert sampling_mask_capture is not None
-                if SYNC_TOKEN_IDS_ACROSS_TP or sampling_info.grammars:
+                if self._syncs_token_ids_across_tp(sampling_info):
                     # Token synchronization can replace the producer-selected token.
                     sampling_mask_capture = sampling_mask_capture._replace(
                         selected_weight=None
@@ -734,15 +741,28 @@ class Sampler(nn.Module):
             batch_rows=capture_rows,
         )
 
+    @staticmethod
+    def _syncs_token_ids_across_tp(sampling_info: SamplingBatchInfo) -> bool:
+        # Off by default to save an all-reduce; correct only while the last all-reduce,
+        # the lm_head matmul and every sampling kernel agree across ranks (the top-p /
+        # top-k renorm kernels run deterministically whenever tp_size > 1, see
+        # sampling_renorm.py). Enable SGLANG_SYNC_TOKEN_IDS_ACROSS_TP when TP ranks still
+        # desynchronize. Grammar always syncs: xgrammar makes it likely. Min-p batches
+        # pick through the top-k renorm, so they sync where flashinfer has no
+        # deterministic top-k (before 0.7.x).
+        return bool(
+            SYNC_TOKEN_IDS_ACROSS_TP
+            or sampling_info.grammars
+            or (
+                sampling_info.need_min_p_sampling
+                and top_k_renorm_may_differ_across_ranks()
+            )
+        )
+
     def _sync_token_ids_across_tp(
         self, batch_next_token_ids: torch.Tensor, sampling_info: SamplingBatchInfo
     ):
-        if SYNC_TOKEN_IDS_ACROSS_TP or sampling_info.grammars:
-            # Off by default to save an all-reduce; correct only while the last all-reduce,
-            # the lm_head matmul and every sampling kernel agree across ranks (the top-p /
-            # top-k renorm kernels run deterministically whenever tp_size > 1, see
-            # sampling_renorm.py). Enable this when TP ranks still desynchronize. Grammar
-            # always syncs: xgrammar makes it likely.
+        if self._syncs_token_ids_across_tp(sampling_info):
 
             # A 1-rank all-reduce is the identity, but its first call lazily creates
             # the communicator, which stalls the first grammar batch after startup.

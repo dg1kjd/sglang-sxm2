@@ -9,8 +9,13 @@ attention TP and CP rank per DP group, keeps the fast kernels.
 """
 
 import unittest
+from unittest import mock
 
-from sglang.srt.layers.sampling_renorm import renorm_deterministic
+from sglang.srt.layers import sampling_renorm
+from sglang.srt.layers.sampling_renorm import (
+    renorm_deterministic,
+    top_k_renorm_may_differ_across_ranks,
+)
 from sglang.srt.runtime_context import get_context, get_parallel, reset_context
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -64,6 +69,44 @@ class TestRenormPolicy(CustomTestCase):
             tp_size=1, enable_deterministic_inference=True
         ):
             self.assertTrue(renorm_deterministic())
+
+
+class TestTopKRenormMayDiffer(CustomTestCase):
+    """flashinfer before 0.7.x has no deterministic top-k renorm; ranks that must
+    agree then get the fallback kernel, and the sampler syncs min-p tokens."""
+
+    def setUp(self):
+        reset_context()
+        self.addCleanup(reset_context)
+
+    def _may_differ(self, tp_size, fi_top_k_deterministic, fi_present=True):
+        with (
+            get_context().override_server_args(tp_size=tp_size),
+            mock.patch.object(
+                sampling_renorm, "_FI_TOP_K_DETERMINISTIC", fi_top_k_deterministic
+            ),
+            mock.patch.object(
+                sampling_renorm,
+                "_flashinfer_sampling",
+                object() if fi_present else None,
+            ),
+        ):
+            return top_k_renorm_may_differ_across_ranks()
+
+    def test_multi_rank_without_deterministic_top_k(self):
+        self.assertTrue(self._may_differ(2, fi_top_k_deterministic=False))
+
+    def test_multi_rank_with_deterministic_top_k(self):
+        self.assertFalse(self._may_differ(2, fi_top_k_deterministic=True))
+
+    def test_single_rank_never_differs(self):
+        self.assertFalse(self._may_differ(1, fi_top_k_deterministic=False))
+
+    def test_no_flashinfer_never_differs(self):
+        # Other platforms' renorm kernels are deterministic already.
+        self.assertFalse(
+            self._may_differ(2, fi_top_k_deterministic=False, fi_present=False)
+        )
 
 
 if __name__ == "__main__":

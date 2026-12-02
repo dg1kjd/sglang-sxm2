@@ -1,4 +1,8 @@
-"""Sampler._sync_token_ids_across_tp skips the all-reduce on a one-rank TP sync group."""
+"""Sampler._sync_token_ids_across_tp: which batches sync, and no all-reduce on a one-rank group.
+
+Min-p batches pick through the top-k renorm; on a flashinfer without a
+deterministic top-k (before 0.7.x) its sums differ in the last bits between
+ranks, so those batches must sync or the ranks can commit different tokens."""
 
 import socket
 import unittest
@@ -19,8 +23,9 @@ from sglang.srt.layers.sampler import Sampler
 
 register_cpu_ci(est_time=15, suite="base-a-test-cpu")
 
-_GRAMMAR_BATCH = SimpleNamespace(grammars=[object()])
-_PLAIN_BATCH = SimpleNamespace(grammars=None)
+_GRAMMAR_BATCH = SimpleNamespace(grammars=[object()], need_min_p_sampling=False)
+_PLAIN_BATCH = SimpleNamespace(grammars=None, need_min_p_sampling=False)
+_MIN_P_BATCH = SimpleNamespace(grammars=None, need_min_p_sampling=True)
 
 
 def _free_port() -> int:
@@ -86,6 +91,38 @@ class TestSamplerTokenIdSync(CustomTestCase):
     def test_plain_batches_never_sync(self):
         _, all_reduce = self._sync(_PLAIN_BATCH)
         all_reduce.assert_not_called()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA sampler bindings")
+    def test_cuda_build_binds_the_flashinfer_samplers(self):
+        # The CUDA branch defines the samplers next to the min-p sync helper.
+        for name in (
+            "min_p_sampling_from_probs",
+            "top_k_top_p_sampling_from_probs",
+            "top_k_renorm_may_differ_across_ranks",
+        ):
+            self.assertTrue(hasattr(sampler_module, name), name)
+
+    def _syncs(self, batch, top_k_may_differ):
+        with (
+            mock.patch.object(sampler_module, "SYNC_TOKEN_IDS_ACROSS_TP", False),
+            mock.patch.object(
+                sampler_module,
+                "top_k_renorm_may_differ_across_ranks",
+                return_value=top_k_may_differ,
+            ),
+        ):
+            return Sampler._syncs_token_ids_across_tp(batch)
+
+    def test_min_p_batches_sync_without_a_deterministic_top_k(self):
+        self.assertTrue(self._syncs(_MIN_P_BATCH, top_k_may_differ=True))
+
+    def test_min_p_batches_skip_the_sync_with_a_deterministic_top_k(self):
+        self.assertFalse(self._syncs(_MIN_P_BATCH, top_k_may_differ=False))
+
+    def test_plain_batches_skip_the_sync_without_a_deterministic_top_k(self):
+        # Without min-p the token is picked by top_k_top_p_sampling_from_probs,
+        # not through the top-k renorm.
+        self.assertFalse(self._syncs(_PLAIN_BATCH, top_k_may_differ=True))
 
     def test_two_rank_group_still_reduces_with_min(self):
         ctx = mp.get_context("spawn")

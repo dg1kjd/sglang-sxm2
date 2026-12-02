@@ -10,7 +10,7 @@ A hybrid model can resume a prefix only from a position where the tree holds a r
 | Level | Checkpoints taken | Per-path cap |
 |---|---|---|
 | `3` | Every prefill chunk and every `--mamba-track-interval` decode boundary, plus fork points and request ends. | Unlimited (or `--mamba-max-states-per-path N`). |
-| `2` (default) | Fork points (`mamba_branching_seqlen`) and request ends. A PD prefill worker treats the complete prompt as the request end. | Soft cap of 1 (or `--mamba-max-states-per-path N`). |
+| `2` (default) | Fork points (`mamba_branching_seqlen`) and request ends. A PD prefill worker treats the complete prompt as the request end. | Soft cap of 2 (or `--mamba-max-states-per-path N`). |
 
 `--mamba-max-states-per-path` is deprecated; an explicit value still sets the soft cap at either level (`-1` = unlimited). Its old meaning is the cap only; level 2 additionally skips intermediate checkpoints except on the paths described below. The cap is a pruning target, not a hard bound: tail, fork, locked, and device-leaf states can be preserved. Budget and measure retained checkpoints as well as running states; do not assume one state slot per session.
 
@@ -50,6 +50,6 @@ Prefix-cache claims need path evidence, not just a hit rate.
 
 ## Pitfalls
 
-- `--mamba-max-states-per-path -1` is an explicit "unlimited", not "unset"; it overrides level 2's soft cap of 1.
+- `--mamba-max-states-per-path -1` is an explicit "unlimited", not "unset"; it overrides level 2's soft cap of 2.
 - The PD prefill exception keys on `len(origin_input_ids)`: the insert that covers the whole prompt keeps its state.
 - Pool splits tuned on AgentX (see the `compute-mamba-ratio` skill) depend on the workload and checkpoint configuration. Recheck both state and KV residency when changing levels; do not copy a tuned split without validation.
