@@ -116,6 +116,8 @@ from sglang.srt.runtime_context import (
     get_parallel,
     linear_attn_parallel_group,
 )
+from sglang.srt.layers.offloader import OffloaderV1
+from sglang.srt.utils.log_utils import log_info_on_rank0
 from sglang.srt.utils import (
     get_bool_env_var,
     is_cuda,
@@ -2754,6 +2756,36 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLForConditionalGeneration):
         )
         self.deepstack_visual_indexes = (
             self.visual.deepstack_visual_indexes if self.visual is not None else []
+        )
+
+    def finalize_after_quant_processing(self) -> None:
+        # Qwen4-35B-A3B on V100: the vision blocks and mergers live in pinned host
+        # memory and each copies its weights to the GPU for its own forward only,
+        # so the tower costs no KV pool between images. The patch and position
+        # embeddings stay on the GPU (``visual.device`` reads the patch embedding).
+        # Qwen3.8-Flash-Next's tower (a qwen4_exp checkpoint) stays on the GPU.
+        visual = self.visual
+        if (
+            visual is None
+            or torch.cuda.get_device_capability() != (7, 0)
+            or getattr(self.config, "source_model_type", None)
+            not in QWEN4_MODEL_TYPES
+        ):
+            return
+        offloader = OffloaderV1(cpu_offload_max_bytes=1 << 62)
+        modules = (*visual.blocks, visual.merger, *visual.deepstack_merger_list)
+        for module in modules:
+            offloader.maybe_offload_to_cpu(module)
+        torch.cuda.empty_cache()
+        moved = sum(
+            p.numel() * p.element_size()
+            for module in modules
+            for p in module.parameters()
+            if p.device.type == "cpu"
+        )
+        log_info_on_rank0(
+            logger,
+            f"Vision tower weights in pinned host memory: {moved / (1 << 20):.0f} MiB per rank",
         )
 
     def get_embed_and_head(self):

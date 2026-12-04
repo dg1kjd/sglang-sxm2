@@ -23,13 +23,13 @@ SXM2 (NVLink) is only needed for speed. Any set of 32 GB V100s should work, PCIe
 | **[Hy4-flash](docs/v100/Hy4-flash.md)**, 220B MoE, NVFP4, DFly | 8× V100 32 GB | 262k | New. Fast tool-call turns over the full 262k context, image and video input. Still being evaluated against GLM-5.3-Flash |
 | **[MiniMax-H3](docs/v100/MiniMax-H3.md)**, video + audio | 4× V100 32 GB | 4–15 s clips | Text-to-video, keyframes, reference image/video/audio |
 | **[SenseNova-Loop-9B](docs/v100/SenseNova-Loop-9B.md)**, 9B looped, fp16 *(experimental)* | 4× V100 32 GB | 262k | Experimental. A small model with image input, 12 parallel requests per 4 GPUs. With 8 GPUs, `SENSENOVA_DP=2` runs a second copy |
-| **[Qwen4-35B-A3B](docs/v100/Qwen4-35B-A3B.md)**, 35B MoE (3B active), official BF16 or NVFP4, MTP *(day-0)* | 4× V100 32 GB | 1M | New, day-0. Text only. The full 1M context on four cards, ~250 tok/s with MTP (NVFP4), ~200 (BF16) |
+| **[Qwen4-35B-A3B](docs/v100/Qwen4-35B-A3B.md)**, 35B MoE (3B active), official BF16 or NVFP4, MTP *(day-0)* | 4× V100 32 GB | 1M | New, day-0. Image and video input. The full 1M context on four cards, ~250 tok/s with MTP (NVFP4), ~200 (BF16) |
 
 Each model page has the full measurements, the exact launch recipe, and why each flag has its value. Other models may load, but they are untested here.
 
 **Which one fits?**
 - **8 cards:** GLM-5.3-Flash for fast turns, with images and video. DeepSeek-V4.1-Flash for the hardest problems, if the host has the RAM.
-- **4 cards:** Qwen3.8-Flash-Next for text and images, Qwen4-35B-A3B for very long text (1M context), MiniMax-H3 for video.
+- **4 cards:** Qwen3.8-Flash-Next for text and images, Qwen4-35B-A3B for very long context (1M) with images, MiniMax-H3 for video.
 - **16 GB cards:** none of the recipes fit. Qwen's weights alone take ~20 GiB per GPU on four cards.
 
 ## Performance
@@ -175,7 +175,7 @@ hf download local-inference-lab/Qwen3.8-Flash-Next-NVFP4 --revision 6c01ac378d22
   --local-dir ~/models/Qwen3.8-Flash-Next-NVFP4-QAD
 FLASH_NEXT_MODEL=~/models/Qwen3.8-Flash-Next-NVFP4-QAD bash scripts/serve_qwen38_flash_next_nvfp4_v100.sh mtp
 
-# Qwen4-35B-A3B (day-0, text only), 4 GPUs. Add `mtp` for ~2x decode at ~898k context.
+# Qwen4-35B-A3B (day-0), 4 GPUs. Add `mtp` for ~2x decode at ~917k context.
 hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920 \
   --local-dir ~/models/Qwen4-35B-A3B
 QWEN4_MODEL=~/models/Qwen4-35B-A3B bash scripts/serve_qwen4_35b_a3b_v100.sh

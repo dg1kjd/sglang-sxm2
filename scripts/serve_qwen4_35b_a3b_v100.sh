@@ -18,6 +18,7 @@
 #   QWEN4_GPUS=0,1,2,3                   (one 4-GPU NVLink domain)
 #   SGLANG_V100_HOST=0.0.0.0 / SGLANG_V100_PORT=11435
 #   QWEN4_MEM_FRACTION=0.93, QWEN4_HICACHE_RATIO=1.2, QWEN4_EXTRA_ARGS=
+#   QWEN4_VISION=1                       (0 serves text only)
 set -euo pipefail
 
 MODE="${1:-target}"
@@ -137,12 +138,23 @@ if [[ "$(cat "$_epoch_file" 2>/dev/null || true)" != "$_page_mark" ]]; then
   echo "$_page_mark" > "$_epoch_file"
 fi
 
+# Image input: the vision tower's weights stay in pinned host memory on V100 (the model
+# moves them after loading), the image cache too, and images are preprocessed on the
+# CPU, so no CUDA context lands on the first card and the KV pool keeps its size.
+if [[ "${QWEN4_VISION:-1}" == 0 ]]; then
+  vision_args=(--disable-multimodal)
+else
+  vision_args=()
+  export SGLANG_USE_HOST_VLM_CACHE="${SGLANG_USE_HOST_VLM_CACHE:-1}"
+  export SGLANG_FORCE_CPU_IMAGE_PREPROCESSING="${SGLANG_FORCE_CPU_IMAGE_PREPROCESSING:-1}"
+fi
+
 # Sizing starts from the Qwen3.8-Flash-Next script (same architecture family);
 # not tuned for this checkpoint yet.
 args=(
   --model-path "$MODEL"
   --tokenizer-path "$MODEL/tokenizer-compat"
-  --disable-multimodal
+  "${vision_args[@]}"
   --served-model-name "$SERVED_NAME"
   --dtype float16
   "${quant_args[@]}"

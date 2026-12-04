@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on 4× V100 (day-0)
 
-Day-0 support for Qwen's official checkpoint, served unquantized: the BF16 weights run in fp16 on four V100s with the model's full 1,048,576-token context. Text only for now (see [Limitations](#limitations)). local-inference-lab's NVFP4 export runs too: faster (~250 tok/s with MTP) and with the full 1M context in `mtp` mode.
+Day-0 support for Qwen's official checkpoint, served unquantized: the BF16 weights run in fp16 on four V100s with the model's full 1,048,576-token context. Image and video input included. local-inference-lab's NVFP4 export runs too: faster (~250 tok/s with MTP) and with the full 1M context in `mtp` mode.
 
 ## Get the model
 
@@ -28,13 +28,13 @@ Or set `SGLANG_V100_FETCH_WEIGHTS=1` when you start the serve script: it downloa
 | model | 35B MoE, 3B active: 40 layers (30 Gated DeltaNet, 10 sparse full attention), 256 experts, top-8, hyper-connections, n-gram (PLE) table |
 | weights | BF16, 106 GiB with the 38 GiB PLE table; served in fp16 (`--dtype float16`, Volta has no BF16), fp16 KV cache. NVFP4: 43 GiB (NVFP4 experts, MXFP8 attention and GDN projections, FP8 PLE) |
 
-The checkpoint's own tokenizer and processor are remote code (`tokenization_qwen4.py`, `processing_qwen4.py`). The script loads none of it: it uses the Jinja tokenizer the checkpoint ships in `tokenizer-compat/`.
+The checkpoint's own tokenizer and processor are remote code (`tokenization_qwen4.py`, `processing_qwen4.py`). The script loads none of it: it uses the Jinja tokenizer the checkpoint ships in `tokenizer-compat/`, and transformers' Qwen3-VL processor with the checkpoint's own image and video settings in place of `processing_qwen4.py` (it expands the image and video placeholders the same way).
 
 ## Run
 
 ```bash
 bash scripts/serve_qwen4_35b_a3b_v100.sh          # full 1M context
-bash scripts/serve_qwen4_35b_a3b_v100.sh mtp      # built-in MTP, ~2x decode, ~898k context
+bash scripts/serve_qwen4_35b_a3b_v100.sh mtp      # built-in MTP, ~2x decode, ~917k context
 ```
 
 Four GPUs of one NVLink domain (`QWEN4_GPUS`, default `0,1,2,3`), port 11435 (`SGLANG_V100_PORT`). Ready in about 2 minutes once the JIT kernels are built.
@@ -67,13 +67,14 @@ detects it from `hf_quant_config.json`.
 
 | | BF16, target only | BF16, `mtp` | NVFP4, `mtp` |
 |---|---:|---:|---:|
-| KV pool (fp16) | 1,093,824 tokens | 898,560 tokens | 1,898,944 tokens |
-| context | 1,048,576 | 898,560 (the pool) | 1,048,576 |
+| KV pool (fp16) | 1,093,824 tokens † | 917,504 tokens | 1,914,368 tokens |
+| context | 1,048,576 | 917,504 (the pool) | 1,048,576 |
 | decode, one stream, code prompt, temperature 0 | 71.8 tok/s * | 199.8 tok/s (3.11 per step) | 250.0 tok/s (2.96 per step) |
 | decode, same prompt, temperature 1 | | 178.8 tok/s (2.89 per step) | 229.5 tok/s (2.86 per step) |
 | decode, eight mixed prompts (code, prose, math, German, agent planning) | | 149.5 tok/s (2.32 per step) | 197.9 tok/s (2.35 per step) |
 
 \* Measured before the Volta kernels for Qwen4's sizes (below); not re-measured.
+† Measured text only; with vision on (the default) the pool is about 15k tokens larger, as in the `mtp` columns.
 
 **Volta kernels for Qwen4's sizes.** The first day-0 build ran Qwen4 on generic paths wherever our hand-written
 Volta kernels were built for Qwen3.8-Flash-Next's sizes: the NVFP4 expert decode, the hyper-connection mix and
@@ -89,6 +90,14 @@ tokens): BF16 98.5% (target only), NVFP4 97.5% (`mtp`). Against the BF16 model a
 times as many tokens the BF16 model finds very unlikely (6.4 vs 1.3 per 10k tokens below p = 0.001, sampled at
 temperature 1), mostly word choices in German text. The BF16 model itself sometimes switches to Chinese inside
 German text; NVFP4 does not add to that.
+
+**Images and video.** On by default (`QWEN4_VISION=0` serves text only). On V100 the vision tower's weights
+stay in pinned host memory, 211 MiB per GPU, and each block copies its weights to the GPU only while it runs. The
+image cache is in host memory, and images are preprocessed on the CPU. So vision costs no KV pool. The pool is even
+~15k tokens larger than in text-only mode, which allocates the tower on the GPU without loading it. Measured with
+numbered test images (answer by text, temperature 0), NVFP4 `mtp`: 448×448 0.4 s, 2048×1536 1.1-1.5 s, 3840×2160 (8,213
+prompt tokens) 4.1-4.4 s end to end, 6/6 correct; an 8-second 640×360 clip 1.0 s, correct. BF16 the same within
+0.5 s. While an image is encoded, GPU memory rises by up to ~1 GB per card for activations.
 
 **Long context.** Needle retrieval (codes hidden at several depths, temperature 0, thinking on): BF16 3/3 at 587k
 and 1,040k tokens (target only), 5/5 at 874k (`mtp`, 130 s); NVFP4 passes at about 1.03M tokens (`mtp`).
@@ -111,16 +120,16 @@ The script shares the Qwen3.8-Flash-Next recipe ([its page](Qwen3.8-Flash-Next.m
 | `--hicache-ratio` | 1.2 | Host KV tier larger than the GPU pool. With a smaller one, a long prefix could not be backed up for eviction and a ~1M prefill stopped with "Prefill out of memory" |
 | `--quantization modelopt_fp4` | NVFP4 exports only | Set when `hf_quant_config.json` is present; MXFP8 layers run 8-bit weights with fp16 math |
 | `--context-length` | 1,048,576 | The model's maximum. Each token costs about 10 KB of KV per GPU |
-| `--mem-fraction-static` | 0.93 | Fits a KV pool above 1M tokens and leaves 2.0 GB per GPU for activations (`QWEN4_MEM_FRACTION`). In `mtp` mode the draft layer's weights and KV take the difference, so the pool is 898,560 tokens |
+| `--mem-fraction-static` | 0.93 | Fits a KV pool above 1M tokens and leaves 2.0 GB per GPU for activations (`QWEN4_MEM_FRACTION`). In `mtp` mode the draft layer's weights and KV take the difference, so the BF16 pool is 917,504 tokens |
 | `--tokenizer-path` | `tokenizer-compat/` | No remote code |
-| `--disable-multimodal` | on | Text only |
+| vision | on (`QWEN4_VISION=0`: `--disable-multimodal`) | Tower weights and image cache in host memory, CPU preprocessing (`SGLANG_USE_HOST_VLM_CACHE=1`, `SGLANG_FORCE_CPU_IMAGE_PREPROCESSING=1`) |
 | `--reasoning-parser`, `--tool-call-parser` | `qwen4` | The model's thinking and tool-call formats |
 | `mtp` mode | EAGLE 3 steps, top-1, 4 draft tokens | The checkpoint's own MTP layer as the draft |
 
 ## Limitations
 
-- Text only. Image and video input need the checkpoint's remote-code processor, which the script does not load.
+- Video input is checked with one short clip only.
 - Tested checkpoints: the official BF16 one and local-inference-lab's NVFP4 export. RadixArk's NVFP4 export also runs (gsm8k, needle, tool calls, repeatability checked once), but in our test it stayed no closer to the BF16 model than local-inference-lab's and decoded 4-6% slower, so we do not test it further.
-- BF16 in `mtp` mode: the context is limited by the KV pool, 898,560 tokens. NVFP4 keeps the full 1M with `mtp`.
+- BF16 in `mtp` mode: the context is limited by the KV pool, 917,504 tokens. NVFP4 keeps the full 1M with `mtp`.
 - Day-0: gsm8k, needle, tool calls, repeatability and a headless Claude Code session (42 tool calls, no errors) are checked; it has not carried long agentic sessions yet.
 - Untested on PCIe V100s.

@@ -269,6 +269,33 @@ def _load_fastokens_processor_over_repaired_backend(tokenizer_name, *args, **kwa
     return processor
 
 
+def _get_qwen4_processor(tokenizer_name: str, model_name: str, revision):
+    """Qwen4 without its remote-code ``Qwen4VLProcessor``.
+
+    That processor expands each ``<|vision_start|><|image_pad|><|vision_end|>``
+    into ``grid_thw.prod() // merge_size**2`` pads (videos: per-frame timestamp
+    blocks), as transformers' Qwen3-VL processor does, with the checkpoint's own
+    Qwen2VLImageProcessor and Qwen3VLVideoProcessor settings.
+    """
+    from transformers import (
+        Qwen2VLImageProcessor,
+        Qwen3VLProcessor,
+        Qwen3VLVideoProcessor,
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(tokenizer_name, revision=revision)
+    return Qwen3VLProcessor(
+        image_processor=Qwen2VLImageProcessor.from_pretrained(
+            model_name, revision=revision
+        ),
+        tokenizer=tokenizer,
+        video_processor=Qwen3VLVideoProcessor.from_pretrained(
+            model_name, revision=revision
+        ),
+        chat_template=tokenizer.chat_template,
+    )
+
+
 def _get_processor(
     tokenizer_name: str,
     *args,
@@ -358,6 +385,14 @@ def _get_processor(
     try:
         if config.model_type == "minimax_m3_vl":
             processor = _get_minimax_m31_processor(tokenizer_name, config, revision)
+        elif (
+            getattr(getattr(config, "text_config", config), "source_model_type", None)
+            in ("qwen4_moe", "qwen4")
+            and not trust_remote_code
+        ):
+            processor = _get_qwen4_processor(
+                tokenizer_name, model_name or tokenizer_name, revision
+            )
         elif "InternVL3_5" in tokenizer_name:
             processor = AutoTokenizer.from_pretrained(
                 tokenizer_name,
