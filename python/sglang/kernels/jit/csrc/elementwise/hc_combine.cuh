@@ -291,8 +291,9 @@ __global__ __launch_bounds__(hc_combine_split_detail::kGateThreads)
  * kHiddenSize, so a slice never straddles two branches and the gate is a
  * per-CTA scalar.
  */
-template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float>
-__global__ __launch_bounds__(hc_combine_split_detail::kApplyThreads)
+template <int64_t kHcCount, int64_t kHiddenSize, bool kUsePDL, typename Float,
+          uint32_t kThreads = hc_combine_split_detail::kApplyThreads>
+__global__ __launch_bounds__(kThreads)
     void hc_combine_apply_kernel(const HcCombineSplitParams __grid_constant__ params) {
   using namespace device;
   using namespace hc_combine_split_detail;
@@ -301,7 +302,7 @@ __global__ __launch_bounds__(hc_combine_split_detail::kApplyThreads)
   constexpr int64_t kRowSize = kHcCount * kHiddenSize;
   constexpr uint32_t kVecsPerRow = kRowSize / kVecLen;
   constexpr uint32_t kVecsPerSplit = kVecsPerRow / kSplit;
-  constexpr uint32_t kVecsPerThread = kVecsPerSplit / kApplyThreads;
+  constexpr uint32_t kVecsPerThread = kVecsPerSplit / kThreads;
   constexpr uint32_t kVecsPerBranch = kHiddenSize / kVecLen;
   static_assert(kVecsPerBranch % kVecsPerSplit == 0);
 
@@ -329,7 +330,7 @@ __global__ __launch_bounds__(hc_combine_split_detail::kApplyThreads)
 
 #pragma unroll
   for (uint32_t j = 0; j < kVecsPerThread; ++j) {
-    const uint32_t vec_idx = vec_base + threadIdx.x + j * kApplyThreads;
+    const uint32_t vec_idx = vec_base + threadIdx.x + j * kThreads;
     const uint32_t col_in_branch = (vec_idx % kVecsPerBranch);
     Storage r_vec;
     r_vec.load(r_ptr, vec_idx);

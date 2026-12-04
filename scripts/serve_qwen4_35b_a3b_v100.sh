@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Serve Qwen/Qwen4-35B-A3B (official BF16 checkpoint, run in fp16) on a
+# Serve Qwen/Qwen4-35B-A3B (official BF16 checkpoint, run in fp16, or a ModelOpt
+# NVFP4 export of it) on a
 # 4x V100 NVLink domain. PLE table on the host (pinned, split across ranks),
 # fp16 KV cache. Day-0 support from upstream PR #55182. No conda, no docker.
 #
@@ -12,11 +13,11 @@
 #   bash scripts/serve_qwen4_35b_a3b_v100.sh mtp       # + built-in MTP-3/4
 #
 # Env overrides:
-#   QWEN4_MODEL=/path/to/Qwen4-35B-A3B   (required)
+#   QWEN4_MODEL=/path/to/Qwen4-35B-A3B   (required; a ModelOpt NVFP4 export works too)
 #   SGLANG_V100_VENV=/path/to/venv       (default: $HOME/sglang-v100-venv)
 #   QWEN4_GPUS=0,1,2,3                   (one 4-GPU NVLink domain)
 #   SGLANG_V100_HOST=0.0.0.0 / SGLANG_V100_PORT=11435
-#   QWEN4_MEM_FRACTION=0.93, QWEN4_HICACHE=8, QWEN4_EXTRA_ARGS=
+#   QWEN4_MEM_FRACTION=0.93, QWEN4_HICACHE_RATIO=1.2, QWEN4_EXTRA_ARGS=
 set -euo pipefail
 
 MODE="${1:-target}"
@@ -80,7 +81,7 @@ export SGLANG_SM70_QWEN_FUSIONS="${SGLANG_SM70_QWEN_FUSIONS:-1}"
 export SGLANG_SM70_QSA_DENSE_PREFILL_MAX_TOKENS="${SGLANG_SM70_QSA_DENSE_PREFILL_MAX_TOKENS:-8192}"
 export SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0
 # No NUMA bind: with the host cache tier, binding each rank's memory to the
-# GPUs' node swap-stormed (moved here from the --hicache-size note).
+# GPUs' node swap-stormed.
 export SGLANG_NUMA_BIND_V2=0
 # V100 runtime pin is sglang-kernel 0.4.6.post1, not upstream 0.4.7.
 export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK="${SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK:-1}"
@@ -112,6 +113,15 @@ export SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE="${SGLANG_HICACHE_FILE_BACKEND
 # config.json and the safetensors index). When either changes, this model's
 # pages are removed once, at the next launch, and recomputed on demand. When a
 # fix changes what a correct page holds, raise HICACHE_PAGE_EPOCH.
+# Quantized exports (ModelOpt, hf_quant_config.json next to config.json): NVFP4
+# experts run on the Volta NVFP4 MoE kernels, and MXFP8 dense layers (where the
+# export has them) stay 8-bit on the SM70 tensor-core kernel.
+quant_args=()
+if [[ -f "$MODEL/hf_quant_config.json" ]]; then
+  quant_args=(--quantization modelopt_fp4)
+  export SGLANG_DSV41_MXFP8_W8A16="${SGLANG_DSV41_MXFP8_W8A16:-1}"
+fi
+
 SERVED_NAME=qwen4-35b-a3b
 HICACHE_PAGE_EPOCH=1
 _weights_id=$(cat "$MODEL/config.json" "$MODEL"/*.safetensors.index.json 2>/dev/null | sha256sum | cut -c1-16)
@@ -135,12 +145,16 @@ args=(
   --disable-multimodal
   --served-model-name "$SERVED_NAME"
   --dtype float16
+  "${quant_args[@]}"
   --reasoning-parser qwen4
   --tool-call-parser qwen4
   --attention-backend tilelang_fa_v100
   --linear-attn-prefill-backend tilelang
   --linear-attn-decode-backend triton
-  --kv-cache-dtype auto
+  # fp16 KV even when an export asks for an FP8 KV cache: the model rounds K and V
+  # to FP4 values (E4M3 block scales) before caching, which fp16 holds exactly,
+  # and the Volta QSA kernels read fp16.
+  --kv-cache-dtype float16
   --tensor-parallel-size 4
   --dp-size 1
   --host "${SGLANG_V100_HOST:-0.0.0.0}"
@@ -152,7 +166,10 @@ args=(
   --chunked-prefill-size 4096
   --max-prefill-tokens 4096
   --enable-hierarchical-cache
-  --hicache-size "${QWEN4_HICACHE:-8}"
+  # Host tier at 1.2x each GPU pool (KV, sparse index, Mamba), so it stays larger than
+  # the GPU pool for every checkpoint and mode. With a smaller host pool, write_back
+  # eviction cannot back a long prefix up, and a ~1M prefill stopped with "Prefill out of memory".
+  --hicache-ratio "${QWEN4_HICACHE_RATIO:-1.2}"
   --hicache-mem-layout page_first
   --hicache-storage-backend file
   --hicache-write-policy write_back

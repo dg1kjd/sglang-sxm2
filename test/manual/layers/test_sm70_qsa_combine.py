@@ -7,13 +7,14 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.mark.parametrize("heads", [4, 6])  # Qwen4-35B-A3B and Qwen3.8 at TP4
 @pytest.mark.parametrize("batch,splits", [(1, 160), (2, 80), (4, 40)])
-def test_combine_reference_masking_and_graph_replay(batch, splits):
+def test_combine_reference_masking_and_graph_replay(batch, splits, heads):
     from sglang.kernels.ops.attention.sm70_qsa_combine import combine
 
     torch.manual_seed(18 + batch)
-    partial = torch.randn((batch, splits, 6, 256), device="cuda", dtype=torch.float16)
-    lse = torch.randn((batch, splits, 6), device="cuda") * 4 + 10
+    partial = torch.randn((batch, splits, heads, 256), device="cuda", dtype=torch.float16)
+    lse = torch.randn((batch, splits, heads), device="cuda") * 4 + 10
     lengths = torch.full((batch,), 25000, device="cuda", dtype=torch.int32)
     raw_partial, raw_lse = partial.clone(), lse.clone()
     combine(partial, lse, lengths, 2048)

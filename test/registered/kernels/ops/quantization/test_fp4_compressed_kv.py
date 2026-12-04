@@ -55,6 +55,25 @@ def test_store_matches_v41_fp4_cache(tokens: int):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_fused_round_trip_matches_torch_for_every_fp16_block_max():
+    """The fused kernel rounds each block scale to E4M3 in software (Volta has no
+    FP8 cast); it must match torch's float8_e4m3fn cast at every fp16 block
+    maximum, subnormal scales and ties included."""
+    from sglang.kernels.ops.attention.dsv4.fp4_rope_fake_quant import (
+        rope_tail_fake_quant_fp4,
+    )
+
+    peaks = torch.arange(0, 65504, 0.25, device="cuda").half().unique()
+    x = torch.zeros(peaks.numel(), 256, device="cuda", dtype=torch.half)
+    x[:, 0], x[:, 1], x[:, 2] = peaks, peaks * 0.37, -peaks * 0.81
+    out = rope_tail_fake_quant_fp4(x.view(-1, 1, 256), None, 0, compressed_kv=True)
+    assert torch.equal(
+        out.view(-1, 256).view(torch.int16),
+        fake_quant_compressed_kv(x).view(torch.int16),
+    )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 def test_store_pair_matches_single_stores():
     k, v = _kv(37, 7), _kv(37, 8)
     loc = torch.randperm(80, device="cuda")[:37]

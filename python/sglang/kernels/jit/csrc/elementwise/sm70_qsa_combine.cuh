@@ -8,6 +8,7 @@
 #include <sgl_kernel/utils.cuh>
 
 namespace sglang::sm70_qsa_combine {
+template <int H>
 __global__ void kernel(const half* __restrict__ partial,
                        const float* __restrict__ lse,
                        const int* __restrict__ lengths, half* __restrict__ out,
@@ -24,13 +25,13 @@ __global__ void kernel(const half* __restrict__ partial,
   __shared__ float maximum, denominator, weights[160], sums[8][D_TILE];
   float local_max = -1073741824.f;
   for (int s = threadIdx.x; s < active; s += NT)
-    local_max = fmaxf(local_max, lse[(batch * splits + s) * 6 + head]);
+    local_max = fmaxf(local_max, lse[(batch * splits + s) * H + head]);
   float mx = Reduce(temp).Reduce(local_max, cub::Max());
   if (threadIdx.x == 0) maximum = mx;
   __syncthreads();
   float local_sum = 0.f;
   for (int s = threadIdx.x; s < active; s += NT) {
-    float w = exp2f(lse[(batch * splits + s) * 6 + head] - maximum);
+    float w = exp2f(lse[(batch * splits + s) * H + head] - maximum);
     weights[s] = w;
     local_sum += w;
   }
@@ -41,7 +42,7 @@ __global__ void kernel(const half* __restrict__ partial,
   for (int s = group; s < active; s += 8) {
     float w = weights[s] / denominator;
     accum = fmaf(
-        w, __half2float(partial[((batch * splits + s) * 6 + head) * 256 + d]),
+        w, __half2float(partial[((batch * splits + s) * H + head) * 256 + d]),
         accum);
   }
   sums[group][threadIdx.x % D_TILE] = accum;
@@ -50,10 +51,11 @@ __global__ void kernel(const half* __restrict__ partial,
     float result = 0.f;
 #pragma unroll
     for (int g = 0; g < 8; ++g) result += sums[g][threadIdx.x];
-    out[(batch * 6 + head) * 256 + d] = __float2half_rn(result);
+    out[(batch * H + head) * 256 + d] = __float2half_rn(result);
   }
 }
 
+template <int H>
 inline void combine(tvm::ffi::TensorView partial, tvm::ffi::TensorView lse,
                     tvm::ffi::TensorView lengths, tvm::ffi::TensorView out,
                     int64_t selected_tokens, int64_t tokens_per_split) {
@@ -61,16 +63,16 @@ inline void combine(tvm::ffi::TensorView partial, tvm::ffi::TensorView lse,
   auto device = SymbolicDevice{};
   device.set_options<kDLCUDA>();
   auto batch = SymbolicSize{}, splits = SymbolicSize{};
-  TensorMatcher({batch, splits, 6, 256})
+  TensorMatcher({batch, splits, H, 256})
       .with_dtype<half>()
       .with_device(device)
       .verify(partial);
-  TensorMatcher({batch, splits, 6})
+  TensorMatcher({batch, splits, H})
       .with_dtype<float>()
       .with_device(device)
       .verify(lse);
   TensorMatcher({batch}).with_dtype<int>().with_device(device).verify(lengths);
-  TensorMatcher({batch, 6, 256})
+  TensorMatcher({batch, H, 256})
       .with_dtype<half>()
       .with_device(device)
       .verify(out);
@@ -79,8 +81,8 @@ inline void combine(tvm::ffi::TensorView partial, tvm::ffi::TensorView lse,
                "Unsupported QSA combine shape");
   RuntimeCheck(selected_tokens > 0 && tokens_per_split > 0,
                "Invalid QSA split sizes");
-  LaunchKernel(dim3(16, 6, batch.unwrap()), 128, device.unwrap())(
-      kernel, static_cast<const half*>(partial.data_ptr()),
+  LaunchKernel(dim3(16, H, batch.unwrap()), 128, device.unwrap())(
+      kernel<H>, static_cast<const half*>(partial.data_ptr()),
       static_cast<const float*>(lse.data_ptr()),
       static_cast<const int*>(lengths.data_ptr()),
       static_cast<half*>(out.data_ptr()), int(splits.unwrap()),

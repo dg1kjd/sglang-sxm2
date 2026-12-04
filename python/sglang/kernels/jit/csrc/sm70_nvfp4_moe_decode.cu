@@ -1,18 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
-// Small-batch NVFP4 MoE decode for Qwen3.8 Flash Next on Volta (SM70).
+// Small-batch NVFP4 MoE decode for Qwen3.8 Flash Next and Qwen4-35B-A3B on
+// Volta (SM70).
 //
-// Marlin is an excellent general grouped-GEMM kernel, but this model's TP4
-// decode shape is unusually skinny: ten independently routed rows, K=2560,
-// and a local expert width of only 160.  Padding every selected expert to an
+// Marlin is an excellent general grouped-GEMM kernel, but these models' TP4
+// decode shapes are unusually skinny: ten (eight) independently routed rows,
+// K=2560 (2048), and a local expert width of only 160 (128).  Padding every
+// selected expert to an
 // 8-row MMA tile leaves most tensor-core work empty.  These kernels instead
 // stream the already-repacked Marlin weights as logical groups of eight output
 // columns.  Split-K exposes enough parallelism for gate/up; down runs one
 // independent work item per (route, 8 output columns).  The dot products use
 // native half2 FMA; FP32 reductions fuse SwiGLU and route-weighted summation.
 //
-// decode() runs two launches (see the vec:: kernels): gate/up with the forty
-// split partials folded in shared memory, then down with SwiGLU, the fifty
-// route/split partials folded in shared memory, and FP16 output. Results are
+// decode() runs two launches (see the vec:: kernels): gate/up with the
+// split partials folded in shared memory, then down with SwiGLU, the
+// route x split partials folded in shared memory, and FP16 output. Results are
 // bit-identical to the original four launches, which remain as
 // decode_legacy() and as the fallback for operands that are not 16-byte
 // aligned.
@@ -30,19 +32,16 @@
 #include <cfloat>
 #include <climits>
 #include <cstdint>
+#include <type_traits>
 #include <cub/block/block_radix_sort.cuh>
 #include <cub/block/block_scan.cuh>
 
 namespace sm70_nvfp4_moe {
 
+// Router shape (topk10 kernels); the MoE kernels take theirs from Shape<>.
 constexpr int kExperts = 512;
 constexpr int kTopK = 10;
-constexpr int kHidden = 2560;
-constexpr int kIntermediate = 160;
-constexpr int kGateUp = 2 * kIntermediate;
 constexpr int kGroupSize = 16;
-constexpr int kSplitK = 40;
-constexpr int kDownSplitK = 5;
 // At batch one, 256 threads give gate/up only 63 CTAs for 80 Volta SMs.
 // Two warps per CTA expose 250 CTAs without changing the reduction order.
 constexpr int kThreads = 64;
@@ -210,6 +209,66 @@ __global__ void topk10_radix_half(const half* __restrict__ logits,
 __device__ __constant__ int kScaleLogicalToStored[8] = {0, 2, 1, 3,
                                                         4, 6, 5, 7};
 
+// One instantiation per served TP4 shape. The dispatch guard in
+// srt/layers/moe/moe_runner/marlin.py and the scratch sizes in
+// kernels/ops/moe/sm70_nvfp4_moe_decode.py admit exactly these.
+struct Qwen38Tp4 {
+  static constexpr int kExperts = 512;
+  static constexpr int kTopK = 10;
+  static constexpr int kHidden = 2560;
+  static constexpr int kIntermediate = 160;
+  static constexpr int kSplitK = 40;
+  static constexpr int kDownSplitK = 5;
+  static constexpr int kGateMinBlocks = 3;
+  static constexpr int kGateMinBlocksPaired = 2;
+};
+
+// Split counts measured on V100 at 1-16 rows; see decode() for the down tiles.
+struct Qwen4Tp4 {
+  static constexpr int kExperts = 256;
+  static constexpr int kTopK = 8;
+  static constexpr int kHidden = 2048;
+  static constexpr int kIntermediate = 128;
+  static constexpr int kSplitK = 32;
+  static constexpr int kDownSplitK = 4;
+  static constexpr int kGateMinBlocks = 3;
+  static constexpr int kGateMinBlocksPaired = 2;
+};
+
+// Packed tile width that marlin_v100's repack picks for an N-column weight
+// (sm70_marlin_auto_packed_macro_n); the word order inside a group follows it.
+constexpr int marlin_macro_n(int n) {
+  return n % 256 == 0 ? 256 : (n % 128 == 0 ? 128 : 64);
+}
+
+template <class M>
+struct Shape : M {
+  static constexpr int kGateUp = 2 * M::kIntermediate;
+  static constexpr int kGateUpMacro = marlin_macro_n(kGateUp);
+  static constexpr int kGateUpSubtiles = kGateUpMacro / 64;
+  static constexpr int kGateUpRowWords = kGateUpMacro / 8;
+  static constexpr int kRouteSplits = M::kTopK * M::kDownSplitK;
+  static_assert(M::kHidden % 256 == 0 && marlin_macro_n(M::kHidden) == 256,
+                "down kernels read the 256-column Marlin tile layout");
+  static_assert(kGateUp % 64 == 0, "gate/up works on 64-column tiles");
+  static_assert((M::kHidden / kGroupSize) % M::kSplitK == 0, "gate/up splits");
+  static_assert((M::kIntermediate / kGroupSize) == 2 * M::kDownSplitK,
+                "each down split covers two 16-row groups (32 activations)");
+};
+
+using Qwen38 = Shape<Qwen38Tp4>;
+using Qwen4 = Shape<Qwen4Tp4>;
+
+// Word offset of (64-column tile, qword in that tile, row r) inside one
+// 16-row group of a Marlin pack with N columns.
+template <int N>
+__device__ __forceinline__ int packed_word(int n_tile, int qword, int r) {
+  constexpr int kMacro = marlin_macro_n(N);
+  constexpr int kSub = kMacro / 64;
+  return (n_tile / kSub) * (kMacro * 2) + r * (kMacro / 8) + qword * kSub +
+         n_tile % kSub;
+}
+
 __device__ __forceinline__ void dequant_fp4x8(uint32_t packed,
                                               __half2* values) {
   // Expand even/odd nibbles once, then interleave zero bytes into four half2
@@ -260,7 +319,7 @@ __device__ __forceinline__ void load_scales8(const uint8_t* encoded, half2* out)
   }
 }
 
-template <bool VectorScales>
+template <class S, bool VectorScales>
 __global__ void __launch_bounds__(kThreads, 2)
 gate_up_partial_kernel(const __half* __restrict__ input,
                        const uint32_t* __restrict__ weight,
@@ -268,6 +327,9 @@ gate_up_partial_kernel(const __half* __restrict__ input,
                        const int* __restrict__ topk_ids,
                        int num_routes,
                        float* __restrict__ partials) {
+  constexpr int kGateUp = S::kGateUp;
+  constexpr int kHidden = S::kHidden;
+  constexpr int kSplitK = S::kSplitK;
   constexpr int kQwords = kGateUp / 8;
   constexpr int kGroups = kHidden / kGroupSize;
   constexpr int kGroupsPerSplit = kGroups / kSplitK;
@@ -282,9 +344,9 @@ gate_up_partial_kernel(const __half* __restrict__ input,
   const int split_route = work / kQwords;
   const int split = split_route % kSplitK;
   const int route = split_route / kSplitK;
-  const int token = route / kTopK;
+  const int token = route / S::kTopK;
   const int expert = topk_ids[route];
-  if (expert < 0 || expert >= kExperts) {
+  if (expert < 0 || expert >= S::kExperts) {
     return;
   }
   const int n_base = qword * 8;
@@ -308,8 +370,8 @@ gate_up_partial_kernel(const __half* __restrict__ input,
           input[token * kHidden + k], input[token * kHidden + k]);
       const int qword_in_tile = qword & 7;
       const int n_tile = qword >> 3;
-      const int offset = group * (kGateUp * 2) + n_tile * 128 +
-                         r * 8 + qword_in_tile;
+      const int offset = group * (kGateUp * 2) +
+                         packed_word<kGateUp>(n_tile, qword_in_tile, r);
       const uint32_t packed = expert_weight[offset];
       __half2 value[4];
       dequant_fp4x8(packed, value);
@@ -328,12 +390,15 @@ gate_up_partial_kernel(const __half* __restrict__ input,
   }
 }
 
+template <class S>
 __global__ void __launch_bounds__(kThreads, 2)
 gate_up_reduce_silu_kernel(const float* __restrict__ partials,
                            const float* __restrict__ global_scales,
                            const int* __restrict__ topk_ids,
                            int num_routes,
                            __half* __restrict__ activated) {
+  constexpr int kIntermediate = S::kIntermediate;
+  constexpr int kGateUp = S::kGateUp;
   const int work = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
   const int kTotal = num_routes * kIntermediate;
   if (work >= kTotal) {
@@ -342,14 +407,14 @@ gate_up_reduce_silu_kernel(const float* __restrict__ partials,
   const int route = work / kIntermediate;
   const int n = work - route * kIntermediate;
   const int expert = topk_ids[route];
-  if (expert < 0 || expert >= kExperts) {
+  if (expert < 0 || expert >= S::kExperts) {
     activated[work] = __float2half(0.0f);
     return;
   }
   float gate = 0.0f;
   float up = 0.0f;
 #pragma unroll
-  for (int split = 0; split < kSplitK; ++split) {
+  for (int split = 0; split < S::kSplitK; ++split) {
     const float* part = partials + (split * num_routes + route) * kGateUp;
     gate += part[n];
     up += part[n + kIntermediate];
@@ -361,7 +426,7 @@ gate_up_reduce_silu_kernel(const float* __restrict__ partials,
   activated[work] = __float2half_rn((gate / (1.0f + __expf(-gate))) * up);
 }
 
-template <bool VectorScales>
+template <class S, bool VectorScales>
 __global__ void __launch_bounds__(kThreads, 2)
 down_partial_kernel(const __half* __restrict__ activated,
                     const uint32_t* __restrict__ weight,
@@ -371,6 +436,9 @@ down_partial_kernel(const __half* __restrict__ activated,
                     const float* __restrict__ topk_weights,
                     int num_routes,
                     float* __restrict__ partials) {
+  constexpr int kHidden = S::kHidden;
+  constexpr int kIntermediate = S::kIntermediate;
+  constexpr int kDownSplitK = S::kDownSplitK;
   constexpr int kQwords = kHidden / 8;
   constexpr int kGroups = kIntermediate / kGroupSize;
   constexpr int kGroupsPerSplit = kGroups / kDownSplitK;
@@ -389,7 +457,7 @@ down_partial_kernel(const __half* __restrict__ activated,
   const int n_base = qword * 8;
   float* out = partials +
                (route * kDownSplitK + split) * kHidden + n_base;
-  if (expert < 0 || expert >= kExperts) {
+  if (expert < 0 || expert >= S::kExperts) {
 #pragma unroll
     for (int p = 0; p < 8; ++p) {
       out[p] = 0.0f;
@@ -436,10 +504,12 @@ down_partial_kernel(const __half* __restrict__ activated,
   }
 }
 
+template <class S>
 __global__ void __launch_bounds__(kThreads, 2)
 down_reduce_kernel(const float* __restrict__ partials,
                    int batch_size,
                    __half* __restrict__ output) {
+  constexpr int kHidden = S::kHidden;
   const int work = static_cast<int>(blockIdx.x) * kThreads + threadIdx.x;
   if (work >= batch_size * kHidden) {
     return;
@@ -448,11 +518,11 @@ down_reduce_kernel(const float* __restrict__ partials,
   const int n = work - token * kHidden;
   float sum = 0.0f;
 #pragma unroll
-  for (int token_route = 0; token_route < kTopK; ++token_route) {
-    const int route = token * kTopK + token_route;
+  for (int token_route = 0; token_route < S::kTopK; ++token_route) {
+    const int route = token * S::kTopK + token_route;
 #pragma unroll
-    for (int split = 0; split < kDownSplitK; ++split) {
-      sum += partials[(route * kDownSplitK + split) * kHidden + n];
+    for (int split = 0; split < S::kDownSplitK; ++split) {
+      sum += partials[(route * S::kDownSplitK + split) * kHidden + n];
     }
   }
   output[work] = __float2half_rn(sum);
@@ -461,41 +531,36 @@ down_reduce_kernel(const float* __restrict__ partials,
 // ---------------------------------------------------------------------------
 // Two-launch decode path (bit-identical to the four-launch legacy path).
 //
-// gate_up_fused_kernel: one CTA per (route, 64-column n_tile) owns all forty
-// 64-k splits of those columns: 320 threads = 40 splits x 8 qwords. Each
+// gate_up_fused_kernel: one CTA per (route, 64-column n_tile) owns all
+// kSplitK 64-k splits of those columns: kSplitK x 8 threads. Each
 // thread keeps the legacy per-column FP16 HFMA2 chain of its split in
 // registers (same products, same k order), loads the 16 x values of a group
 // with two 128-bit loads and the 8 scale bytes with one 64-bit load, and parks
 // the FP32 split partial in shared memory. Sixty-four threads then fold the
-// forty partials in split order (0.0f + p0 + ... + p39), multiply by the
+// partials in split order (0.0f + p0 + p1 + ...), multiply by the
 // expert global scale, and store the FP32 pre-activations gate|up of the
-// route into gate_up_partials[route][320]. One 4-byte weight word per thread
+// route into gate_up_partials[route][2 * I]. One 4-byte weight word per thread
 // per k is deliberate: eight lanes cover each 32-byte (n_tile, r) row, which
 // measured faster on V100 DRAM than 8- or 16-byte per-thread loads of the
-// same layout (fewer distinct rows in flight per warp).
+// same layout (fewer distinct rows in flight per warp). With a 256-column
+// Marlin tile (Qwen4's N = 256) a CTA takes eight adjacent words of a row,
+// which span all four 64-column subtiles.
 //
-// down_fused_kernel: one CTA per (token, C-column output tile) owns all ten
-// routes x five 32-k splits of those columns. Each thread evaluates SwiGLU
-// exactly as gate_up_reduce_silu did (FP32 -> FP16), runs the FP16 HFMA2
-// chain over QWD packed words per k (uint2/uint4 loads), applies
-// global*topk_weight, and parks the FP32 product in shared memory. C threads
-// fold the fifty partials in route-major/split-minor order and write FP16
-// output. Products are formed with __fmul_rn so they can never contract into
-// the fold's adds. No global partials, no reduce launches, no counters.
+// down_fused_kernel: one CTA per (token, C-column output tile) owns all
+// top-k routes x kDownSplitK 32-k splits of those columns. Each thread
+// evaluates SwiGLU exactly as gate_up_reduce_silu did (FP32 -> FP16), runs
+// the FP16 HFMA2 chain over QWD packed words per k (uint2/uint4 loads),
+// applies global*topk_weight, and parks the FP32 product in shared memory.
+// C threads fold the route x split partials in route-major/split-minor order
+// and write FP16 output. Products are formed with __fmul_rn so they can never
+// contract into the fold's adds. No global partials, no reduce launches, no
+// counters.
 // ---------------------------------------------------------------------------
 
 namespace vec {
 
-constexpr int kNTiles = kGateUp / 64;                                  // 5
-constexpr int kW13ExpertWords = (kHidden / 16) * (kGateUp * 2);        // 102400
-constexpr int kW2ExpertWords = (kIntermediate / 16) * (kHidden * 2);   // 51200
-constexpr int kGroupsPerSplit1 = (kHidden / kGroupSize) / kSplitK;     // 4
-constexpr int kGroupsPerSplit2 = (kIntermediate / kGroupSize) / kDownSplitK;  // 2
-constexpr int kRouteSplits = kTopK * kDownSplitK;                      // 50
-constexpr int kGateThreads = kSplitK * 8;                              // 320
 constexpr int kMaxRows = 16;
 constexpr int kPlanThreads = 256;
-static_assert(kMaxRows * kTopK <= kPlanThreads);
 constexpr int kSmemPad = 4;
 
 template <int N>
@@ -533,8 +598,10 @@ __device__ __forceinline__ half2 broadcast_half(const uint32_t (&x)[N], int k) {
 // Pack valid routes into same-expert pairs. Keep original route IDs so down
 // can fold weights in the original top-k order. The extra entry holds the
 // group count, allowing a fixed launch grid during CUDA graph replay.
+template <class S>
 __global__ void plan_gate_up_routes(const int* __restrict__ ids, int num_routes,
                                     int2* __restrict__ groups) {
+  static_assert(kMaxRows * S::kTopK <= kPlanThreads);
   using Sort = cub::BlockRadixSort<int, kPlanThreads, 1>;
   using Scan = cub::BlockScan<int, kPlanThreads>;
   __shared__ union {
@@ -544,8 +611,9 @@ __global__ void plan_gate_up_routes(const int* __restrict__ ids, int num_routes,
   __shared__ int sorted[kPlanThreads];
   const int tid = threadIdx.x;
   const int expert = tid < num_routes ? ids[tid] : -1;
-  int key[1] = {expert >= 0 && expert < kExperts ? expert * kPlanThreads + tid
-                                                : INT_MAX};
+  int key[1] = {expert >= 0 && expert < S::kExperts
+                    ? expert * kPlanThreads + tid
+                    : INT_MAX};
   Sort(scratch.sort).Sort(key);
   sorted[tid] = key[0];
   __syncthreads();
@@ -568,8 +636,8 @@ __global__ void plan_gate_up_routes(const int* __restrict__ ids, int num_routes,
   if (tid == 0) groups[num_routes] = make_int2(count, 0);
 }
 
-template <int MINB, bool Grouped = false>
-__global__ void __launch_bounds__(kGateThreads, MINB)
+template <class S, int MINB, bool Grouped = false>
+__global__ void __launch_bounds__(S::kSplitK * 8, MINB)
 gate_up_fused_kernel(const __half* __restrict__ input,
                      const uint32_t* __restrict__ weight,
                      const uint8_t* __restrict__ scales,
@@ -577,8 +645,14 @@ gate_up_fused_kernel(const __half* __restrict__ input,
                      const int* __restrict__ topk_ids, int num_routes,
                      float* __restrict__ pre_act,
                      const int2* __restrict__ groups) {
+  constexpr int kGateUp = S::kGateUp;
+  constexpr int kHidden = S::kHidden;
+  constexpr int kNTiles = kGateUp / 64;
+  constexpr int kSub = S::kGateUpSubtiles;
+  constexpr int kGroupsPerSplit1 = (kHidden / kGroupSize) / S::kSplitK;
+  constexpr int kW13ExpertWords = (kHidden / 16) * (kGateUp * 2);
   constexpr int kStride = 64 + kSmemPad;
-  __shared__ __align__(16) float part_s[kSplitK * kStride];
+  __shared__ __align__(16) float part_s[S::kSplitK * kStride];
   const int bid = static_cast<int>(blockIdx.x);
   const int group = bid / kNTiles;
   const int n_tile = bid % kNTiles;
@@ -588,19 +662,26 @@ gate_up_fused_kernel(const __half* __restrict__ input,
     routes = groups[group];
   }
   const int expert = topk_ids[routes.x];
-  if (expert < 0 || expert >= kExperts) return;
-  const int qword = threadIdx.x & 7;  // qword_in_tile
+  if (expert < 0 || expert >= S::kExperts) return;
+  const int qword = threadIdx.x & 7;  // word among the CTA's eight in a row
   const int split = threadIdx.x >> 3;
   const int group0 = split * kGroupsPerSplit1;
+  // The CTA's eight words: row words [8 * (n_tile % kSub), +8) of Marlin
+  // tile n_tile / kSub. Word w holds 64-column subtile w % kSub, qword w / kSub.
+  const int macro = n_tile / kSub;
+  const int word = (n_tile % kSub) * 8 + qword;
   const uint32_t* wp = weight + expert * kW13ExpertWords +
-                       group0 * (kGateUp * 2) + n_tile * 128 + qword;
-  const uint8_t* sp = scales + static_cast<int64_t>(expert) *
-                                   (kHidden / kGroupSize) * kGateUp +
-                      group0 * kGateUp + (n_tile * 8 + qword) * 8;
-  const __half* xp = input + (routes.x / kTopK) * kHidden + group0 * kGroupSize;
+                       group0 * (kGateUp * 2) +
+                       macro * (S::kGateUpMacro * 2) + word;
+  const uint8_t* sp =
+      scales + static_cast<int64_t>(expert) * (kHidden / kGroupSize) * kGateUp +
+      group0 * kGateUp +
+      (macro * S::kGateUpRowWords + (word % kSub) * 8 + word / kSub) * 8;
+  const __half* xp =
+      input + (routes.x / S::kTopK) * kHidden + group0 * kGroupSize;
   const bool has_pair = Grouped && routes.y >= 0;
   const __half* xp_pair =
-      has_pair ? input + (routes.y / kTopK) * kHidden + group0 * kGroupSize
+      has_pair ? input + (routes.y / S::kTopK) * kHidden + group0 * kGroupSize
                : nullptr;
 
   half2 acc[4], acc_pair[4];
@@ -627,7 +708,8 @@ gate_up_fused_kernel(const __half* __restrict__ input,
     }
 #pragma unroll
     for (int r = 0; r < kGroupSize; ++r) {
-      const uint32_t w = __ldg(wp + g * (kGateUp * 2) + r * 8);
+      const uint32_t w =
+          __ldg(wp + g * (kGateUp * 2) + r * S::kGateUpRowWords);
       const half2 x = broadcast_half(xr, r);
       half2 v[4];
       dequant_fp4x8(w, v);
@@ -643,6 +725,10 @@ gate_up_fused_kernel(const __half* __restrict__ input,
   }
 
   const float global = global_scales[expert] * kMarlinScaleCompensation;
+  // Fold thread t sums shared column t: word t >> 3, column t & 7 of it.
+  const int fold_word = (n_tile % kSub) * 8 + (threadIdx.x >> 3);
+  const int column = macro * S::kGateUpMacro + (fold_word % kSub) * 64 +
+                     (fold_word / kSub) * 8 + (threadIdx.x & 7);
   for (int i = 0; i < (has_pair ? 2 : 1); ++i) {
     if (i != 0) __syncthreads();
     float* row = part_s + split * kStride + qword * 8;
@@ -657,21 +743,22 @@ gate_up_fused_kernel(const __half* __restrict__ input,
     if (threadIdx.x < 64) {
       float sum = 0.0f;
 #pragma unroll
-      for (int k = 0; k < kSplitK; ++k) sum += part_s[k * kStride + threadIdx.x];
+      for (int k = 0; k < S::kSplitK; ++k) sum += part_s[k * kStride + threadIdx.x];
       const int route = i == 0 ? routes.x : routes.y;
-      pre_act[route * kGateUp + n_tile * 64 + threadIdx.x] = sum * global;
+      pre_act[route * kGateUp + column] = sum * global;
     }
   }
 }
 
 // C = output columns per CTA (64, 128, or 256 = one Marlin 256-column group
 // tile), QWD = packed words per thread per k (1, 2 or 4), NSTAGE = shared
-// fold stages (50/NSTAGE partials parked at a time), SACT = evaluate the
-// token's 10x160 SwiGLU once per CTA into shared memory instead of per
-// thread. CTA order is tile-major (all tokens of one tile adjacent) so tokens
-// that share experts stream those weights through L2 together.
-template <int C, int QWD, int NSTAGE, int MINB, bool SACT>
-__global__ void __launch_bounds__(kRouteSplits * (C / 8) / QWD, MINB)
+// fold stages (kRouteSplits/NSTAGE partials parked at a time), SACT =
+// evaluate the token's top-k x I SwiGLU once per CTA into shared memory
+// instead of per thread. CTA order is tile-major (all tokens of one tile
+// adjacent) so tokens that share experts stream those weights through L2
+// together.
+template <class S, int C, int QWD, int NSTAGE, int MINB, bool SACT>
+__global__ void __launch_bounds__(S::kRouteSplits * (C / 8) / QWD, MINB)
 down_fused_kernel(const float* __restrict__ pre_act,
                   const uint32_t* __restrict__ weight,
                   const uint8_t* __restrict__ scales,
@@ -679,12 +766,20 @@ down_fused_kernel(const float* __restrict__ pre_act,
                   const int* __restrict__ topk_ids,
                   const float* __restrict__ topk_weights, int batch_size,
                   __half* __restrict__ output) {
+  constexpr int kHidden = S::kHidden;
+  constexpr int kIntermediate = S::kIntermediate;
+  constexpr int kGateUp = S::kGateUp;
+  constexpr int kTopK = S::kTopK;
+  constexpr int kDownSplitK = S::kDownSplitK;
+  constexpr int kRouteSplits = S::kRouteSplits;
+  constexpr int kGroupsPerSplit2 = 2;
+  constexpr int kW2ExpertWords = (kIntermediate / 16) * (kHidden * 2);
   constexpr int kThreadsK2 = kRouteSplits * (C / 8) / QWD;
   constexpr int kTilesPerGnt = 256 / C;
   constexpr int kRowWords = C / 8;          // words of this tile per 32-word row
   constexpr int kParts = kRowWords / QWD;   // threads per (route, split)
   constexpr int kStageRs = kRouteSplits / NSTAGE;
-  static_assert(kRouteSplits % NSTAGE == 0, "stages must divide 50");
+  static_assert(kRouteSplits % NSTAGE == 0, "stages must divide route x split");
   static_assert(kThreadsK2 >= C, "need C fold threads");
   constexpr int kStride = C + kSmemPad;
   __shared__ __align__(16) float part_s[kStageRs * kStride];
@@ -704,7 +799,7 @@ down_fused_kernel(const float* __restrict__ pre_act,
   const int qit = word0 >> 2;
   const int st0 = word0 & 3;
   const int expert = topk_ids[route];
-  const bool valid = expert >= 0 && expert < kExperts;
+  const bool valid = expert >= 0 && expert < S::kExperts;
   const int group0 = split * kGroupsPerSplit2;
 
   uint32_t act[16];  // this split's 32 FP16 activations, packed in pairs
@@ -715,7 +810,7 @@ down_fused_kernel(const float* __restrict__ pre_act,
       const int k = (i - rl * (kIntermediate / 2)) * 2;
       const int rt = token * kTopK + rl;
       const int e = topk_ids[rt];
-      if (e >= 0 && e < kExperts) {
+      if (e >= 0 && e < S::kExperts) {
         const float2 gt =
             *reinterpret_cast<const float2*>(pre_act + rt * kGateUp + k);
         const float2 up = *reinterpret_cast<const float2*>(
@@ -844,43 +939,61 @@ down_fused_kernel(const float* __restrict__ pre_act,
 static bool aligned_to(const void* p, uintptr_t a) {
   return (reinterpret_cast<uintptr_t>(p) % a) == 0;
 }
-void decode_legacy(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
+
+template <class S>
+void check_weight_shapes(const torch::Tensor& w13, const torch::Tensor& w2,
+                         const torch::Tensor& w13_scales,
+                         const torch::Tensor& w2_scales) {
+  TORCH_CHECK(w13.is_cuda() && w13.scalar_type() == at::kInt && w13.dim() == 3 &&
+                  w13.size(1) == S::kHidden / 16 && w13.size(2) == S::kGateUp * 2,
+              "w13 must be CUDA int32 Marlin weights [E, ", S::kHidden / 16, ", ",
+              S::kGateUp * 2, "]");
+  TORCH_CHECK(w2.is_cuda() && w2.scalar_type() == at::kInt && w2.dim() == 3 &&
+                  w2.size(0) == w13.size(0) &&
+                  w2.size(1) == S::kIntermediate / 16 && w2.size(2) == S::kHidden * 2,
+              "w2 must be CUDA int32 Marlin weights [E, ", S::kIntermediate / 16,
+              ", ", S::kHidden * 2, "]");
+  TORCH_CHECK(w13_scales.is_cuda() && w13_scales.element_size() == 1 &&
+                  w13_scales.numel() ==
+                      w13.size(0) * (S::kHidden / kGroupSize) * S::kGateUp,
+              "w13_scales must be byte-sized CUDA metadata [E, K/16, N]");
+  TORCH_CHECK(w2_scales.is_cuda() && w2_scales.element_size() == 1 &&
+                  w2_scales.numel() ==
+                      w13.size(0) * (S::kIntermediate / kGroupSize) * S::kHidden,
+              "w2_scales must be byte-sized CUDA metadata [E, K/16, N]");
+}
+
+template <class S>
+void decode_legacy_impl(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
             torch::Tensor w13_scales, torch::Tensor w2_scales,
             torch::Tensor w13_global, torch::Tensor w2_global,
             torch::Tensor topk_ids, torch::Tensor topk_weights,
             torch::Tensor gate_up_partials, torch::Tensor activated,
             torch::Tensor down_partials, torch::Tensor output) {
-  TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kHalf &&
-                  input.dim() == 2 && input.size(0) >= 1 &&
-                  input.size(0) <= vec::kMaxRows && input.size(1) == kHidden,
-              "input must be CUDA FP16 [M, 2560], 1 <= M <= 16");
+  constexpr int kHidden = S::kHidden;
+  constexpr int kIntermediate = S::kIntermediate;
+  constexpr int kGateUp = S::kGateUp;
   const int batch_size = static_cast<int>(input.size(0));
-  const int num_routes = batch_size * kTopK;
-  TORCH_CHECK(w13.is_cuda() && w13.scalar_type() == at::kInt,
-              "w13 must be CUDA int32 Marlin weights");
-  TORCH_CHECK(w2.is_cuda() && w2.scalar_type() == at::kInt,
-              "w2 must be CUDA int32 Marlin weights");
-  TORCH_CHECK(w13_scales.is_cuda() && w13_scales.element_size() == 1,
-              "w13_scales must be byte-sized CUDA metadata");
-  TORCH_CHECK(w2_scales.is_cuda() && w2_scales.element_size() == 1,
-              "w2_scales must be byte-sized CUDA metadata");
+  const int num_routes = batch_size * S::kTopK;
+  check_weight_shapes<S>(w13, w2, w13_scales, w2_scales);
   TORCH_CHECK(w13_global.scalar_type() == at::kFloat &&
                   w2_global.scalar_type() == at::kFloat,
               "global scales must be FP32");
   TORCH_CHECK(topk_ids.scalar_type() == at::kInt &&
                   topk_ids.numel() == num_routes,
-              "topk_ids must be int32 [M, 10]");
+              "topk_ids must be int32 [M, ", S::kTopK, "]");
   TORCH_CHECK(topk_weights.scalar_type() == at::kFloat &&
                   topk_weights.numel() == num_routes,
-              "topk_weights must be FP32 [M, 10]");
+              "topk_weights must be FP32 [M, ", S::kTopK, "]");
   TORCH_CHECK(gate_up_partials.scalar_type() == at::kFloat &&
-                  gate_up_partials.numel() == kSplitK * num_routes * kGateUp,
+                  gate_up_partials.numel() == S::kSplitK * num_routes * kGateUp,
               "gate_up_partials has the wrong shape");
   TORCH_CHECK(activated.scalar_type() == at::kHalf &&
                   activated.numel() == num_routes * kIntermediate,
               "activated has the wrong shape");
   TORCH_CHECK(down_partials.scalar_type() == at::kFloat &&
-                  down_partials.numel() == num_routes * kDownSplitK * kHidden,
+                  down_partials.numel() ==
+                      num_routes * S::kDownSplitK * kHidden,
               "down_partials has the wrong shape");
   TORCH_CHECK(output.scalar_type() == at::kHalf &&
                   output.numel() == batch_size * kHidden,
@@ -888,10 +1001,10 @@ void decode_legacy(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
 
   const at::cuda::OptionalCUDAGuard guard(device_of(input));
   const cudaStream_t stream = at::cuda::getCurrentCUDAStream(input.get_device());
-  const int gate_up_work = num_routes * kSplitK * (kGateUp / 8);
+  const int gate_up_work = num_routes * S::kSplitK * (kGateUp / 8);
   const auto gate_kernel = (reinterpret_cast<uintptr_t>(w13_scales.data_ptr()) % 8 == 0)
-                               ? gate_up_partial_kernel<true>
-                               : gate_up_partial_kernel<false>;
+                               ? gate_up_partial_kernel<S, true>
+                               : gate_up_partial_kernel<S, false>;
   gate_kernel<<<(gate_up_work + kThreads - 1) / kThreads, kThreads,
                            0, stream>>>(
       reinterpret_cast<const __half*>(input.data_ptr<at::Half>()),
@@ -899,15 +1012,15 @@ void decode_legacy(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
       reinterpret_cast<const uint8_t*>(w13_scales.data_ptr()),
       topk_ids.data_ptr<int>(), num_routes, gate_up_partials.data_ptr<float>());
   const int activated_work = num_routes * kIntermediate;
-  gate_up_reduce_silu_kernel<<<
+  gate_up_reduce_silu_kernel<S><<<
       (activated_work + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
       gate_up_partials.data_ptr<float>(), w13_global.data_ptr<float>(),
       topk_ids.data_ptr<int>(), num_routes,
       reinterpret_cast<__half*>(activated.data_ptr<at::Half>()));
-  const int down_work = num_routes * kDownSplitK * (kHidden / 8);
+  const int down_work = num_routes * S::kDownSplitK * (kHidden / 8);
   const auto down_kernel = (reinterpret_cast<uintptr_t>(w2_scales.data_ptr()) % 8 == 0)
-                               ? down_partial_kernel<true>
-                               : down_partial_kernel<false>;
+                               ? down_partial_kernel<S, true>
+                               : down_partial_kernel<S, false>;
   down_kernel<<<(down_work + kThreads - 1) / kThreads, kThreads, 0,
                         stream>>>(
       reinterpret_cast<const __half*>(activated.data_ptr<at::Half>()),
@@ -916,31 +1029,31 @@ void decode_legacy(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
       w2_global.data_ptr<float>(), topk_ids.data_ptr<int>(),
       topk_weights.data_ptr<float>(), num_routes, down_partials.data_ptr<float>());
   const int output_work = batch_size * kHidden;
-  down_reduce_kernel<<<(output_work + kThreads - 1) / kThreads, kThreads, 0,
+  down_reduce_kernel<S><<<(output_work + kThreads - 1) / kThreads, kThreads, 0,
                        stream>>>(down_partials.data_ptr<float>(), batch_size,
                                 reinterpret_cast<__half*>(
                                     output.data_ptr<at::Half>()));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-
-void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
+template <class S>
+void decode_impl(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
             torch::Tensor w13_scales, torch::Tensor w2_scales,
             torch::Tensor w13_global, torch::Tensor w2_global,
             torch::Tensor topk_ids, torch::Tensor topk_weights,
             torch::Tensor gate_up_partials, torch::Tensor activated,
             torch::Tensor down_partials, torch::Tensor output,
             torch::Tensor route_groups) {
-  TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kHalf &&
-                  input.dim() == 2 && input.size(0) >= 1 &&
-                  input.size(0) <= vec::kMaxRows && input.size(1) == kHidden,
-              "input must be CUDA FP16 [M, 2560], 1 <= M <= 16");
+  constexpr int kHidden = S::kHidden;
+  constexpr int kGateUp = S::kGateUp;
+  constexpr int kNTiles = kGateUp / 64;
+  constexpr int kGateThreads = S::kSplitK * 8;
   const int batch_size = static_cast<int>(input.size(0));
-  const int num_routes = batch_size * kTopK;
+  const int num_routes = batch_size * S::kTopK;
   const bool legacy_scratch =
-      gate_up_partials.numel() == kSplitK * num_routes * kGateUp &&
-      activated.numel() == num_routes * kIntermediate &&
-      down_partials.numel() == num_routes * kDownSplitK * kHidden;
+      gate_up_partials.numel() == S::kSplitK * num_routes * kGateUp &&
+      activated.numel() == num_routes * S::kIntermediate &&
+      down_partials.numel() == num_routes * S::kDownSplitK * kHidden;
   const bool vector_ok =
       aligned_to(input.data_ptr(), 16) && aligned_to(w13.data_ptr(), 16) &&
       aligned_to(w2.data_ptr(), 16) && aligned_to(w13_scales.data_ptr(), 16) &&
@@ -949,32 +1062,25 @@ void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
   if (!vector_ok) {
     TORCH_CHECK(legacy_scratch,
                 "unaligned operands need the legacy scratch buffers");
-    decode_legacy(input, w13, w2, w13_scales, w2_scales, w13_global, w2_global,
-                  topk_ids, topk_weights, gate_up_partials, activated,
-                  down_partials, output);
+    decode_legacy_impl<S>(input, w13, w2, w13_scales, w2_scales, w13_global,
+                          w2_global, topk_ids, topk_weights, gate_up_partials,
+                          activated, down_partials, output);
     return;
   }
-  TORCH_CHECK(w13.is_cuda() && w13.scalar_type() == at::kInt,
-              "w13 must be CUDA int32 Marlin weights");
-  TORCH_CHECK(w2.is_cuda() && w2.scalar_type() == at::kInt,
-              "w2 must be CUDA int32 Marlin weights");
-  TORCH_CHECK(w13_scales.is_cuda() && w13_scales.element_size() == 1,
-              "w13_scales must be byte-sized CUDA metadata");
-  TORCH_CHECK(w2_scales.is_cuda() && w2_scales.element_size() == 1,
-              "w2_scales must be byte-sized CUDA metadata");
+  check_weight_shapes<S>(w13, w2, w13_scales, w2_scales);
   TORCH_CHECK(w13_global.scalar_type() == at::kFloat &&
                   w2_global.scalar_type() == at::kFloat,
               "global scales must be FP32");
   TORCH_CHECK(topk_ids.scalar_type() == at::kInt &&
                   topk_ids.numel() == num_routes,
-              "topk_ids must be int32 [M, 10]");
+              "topk_ids must be int32 [M, ", S::kTopK, "]");
   TORCH_CHECK(topk_weights.scalar_type() == at::kFloat &&
                   topk_weights.numel() == num_routes,
-              "topk_weights must be FP32 [M, 10]");
+              "topk_weights must be FP32 [M, ", S::kTopK, "]");
   TORCH_CHECK(gate_up_partials.is_cuda() &&
                   gate_up_partials.scalar_type() == at::kFloat &&
                   gate_up_partials.numel() >= num_routes * kGateUp,
-              "gate_up_partials needs at least M*10*320 FP32 elements");
+              "gate_up_partials needs at least M*top_k*2I FP32 elements");
   TORCH_CHECK(output.scalar_type() == at::kHalf &&
                   output.numel() == batch_size * kHidden,
               "output has the wrong shape");
@@ -994,8 +1100,8 @@ void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
   // both routes of a pair. The gate scratch and the fused down reduction
   // retain the original per-token route order.
   if (batch_size <= 4) {
-    vec::gate_up_fused_kernel<3>
-        <<<num_routes * vec::kNTiles, vec::kGateThreads, 0, stream>>>(
+    vec::gate_up_fused_kernel<S, S::kGateMinBlocks>
+        <<<num_routes * kNTiles, kGateThreads, 0, stream>>>(
             x, w13p, s13p, w13_global.data_ptr<float>(), ids, num_routes, pre,
             nullptr);
   } else {
@@ -1003,34 +1109,84 @@ void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
                     route_groups.numel() == 2 * (num_routes + 1),
                 "route_groups must contain one int32 pair per route and the count");
     auto* groups = reinterpret_cast<int2*>(route_groups.data_ptr<int>());
-    vec::plan_gate_up_routes<<<1, vec::kPlanThreads, 0, stream>>>(ids, num_routes,
-                                                                  groups);
-    vec::gate_up_fused_kernel<2, true>
-        <<<num_routes * vec::kNTiles, vec::kGateThreads, 0, stream>>>(
+    vec::plan_gate_up_routes<S><<<1, vec::kPlanThreads, 0, stream>>>(
+        ids, num_routes, groups);
+    vec::gate_up_fused_kernel<S, S::kGateMinBlocksPaired, true>
+        <<<num_routes * kNTiles, kGateThreads, 0, stream>>>(
             x, w13p, s13p, w13_global.data_ptr<float>(), ids, num_routes, pre,
             groups);
   }
-  // Down: CTA = (token, column tile) x all 10 routes x 5 splits. Tile-major
+  // Down: CTA = (token, column tile) x all top-k routes x splits. Tile-major
   // order keeps every token's CTA for one tile resident together.
   const float* g2 = w2_global.data_ptr<float>();
   const float* tw = topk_weights.data_ptr<float>();
-  // Tile shapes per row count were picked by measurement on V100 (cold
-  // 512-expert weights): wider tiles keep each warp's loads inside fewer
-  // DRAM rows; narrow tiles keep small batches spread over all 80 SMs.
 #define MOE_VEC_LAUNCH_DOWN(C, QWD, NS, MB, SA)                              \
-  vec::down_fused_kernel<C, QWD, NS, MB, SA>                                 \
-      <<<batch_size * (kHidden / C), vec::kRouteSplits * (C / 8) / QWD, 0,   \
+  vec::down_fused_kernel<S, C, QWD, NS, MB, SA>                              \
+      <<<batch_size * (kHidden / C), S::kRouteSplits * (C / 8) / QWD, 0,     \
          stream>>>(pre, w2p, s2p, g2, ids, tw, batch_size, out)
-  if (batch_size <= 2 || batch_size == 4) {
-    MOE_VEC_LAUNCH_DOWN(64, 1, 1, 2, false);   // 40*M CTAs x 400 threads
-  } else if (batch_size == 3) {
-    MOE_VEC_LAUNCH_DOWN(128, 2, 2, 2, false);  // 60 CTAs x 400 threads
+  // Tile shapes per row count were picked by measurement on V100 (cold
+  // weights): wider tiles keep each warp's loads inside fewer DRAM rows;
+  // narrow tiles keep small batches spread over all 80 SMs.
+  if constexpr (std::is_same_v<S, Qwen38>) {
+    if (batch_size <= 2 || batch_size == 4) {
+      MOE_VEC_LAUNCH_DOWN(64, 1, 1, 2, false);   // 40*M CTAs x 400 threads
+    } else if (batch_size == 3) {
+      MOE_VEC_LAUNCH_DOWN(128, 2, 2, 2, false);  // 60 CTAs x 400 threads
+    } else {
+      MOE_VEC_LAUNCH_DOWN(256, 2, 2, 1, true);   // 10*M CTAs x 800 threads
+    }
   } else {
-    MOE_VEC_LAUNCH_DOWN(256, 2, 2, 1, true);   // 10*M CTAs x 800 threads
+    if (batch_size <= 4) {
+      MOE_VEC_LAUNCH_DOWN(64, 1, 1, 2, false);   // 32*M CTAs x 256 threads
+    } else {
+      MOE_VEC_LAUNCH_DOWN(256, 2, 2, 1, true);   // 8*M CTAs x 512 threads
+    }
   }
 #undef MOE_VEC_LAUNCH_DOWN
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
+
+// The hidden size selects the shape set; the weight checks then require the
+// matching Marlin packs.
+#define MOE_DISPATCH_SHAPE(FN, ...)                                            \
+  do {                                                                         \
+    TORCH_CHECK(input.is_cuda() && input.scalar_type() == at::kHalf &&         \
+                    input.dim() == 2 && input.size(0) >= 1 &&                  \
+                    input.size(0) <= vec::kMaxRows,                            \
+                "input must be CUDA FP16 [M, H], 1 <= M <= 16");               \
+    if (input.size(1) == Qwen38::kHidden) {                                    \
+      FN<Qwen38>(__VA_ARGS__);                                                 \
+    } else if (input.size(1) == Qwen4::kHidden) {                              \
+      FN<Qwen4>(__VA_ARGS__);                                                  \
+    } else {                                                                   \
+      TORCH_CHECK(false, "hidden size must be 2560 (Qwen3.8) or 2048 (Qwen4)"); \
+    }                                                                          \
+  } while (0)
+
+void decode_legacy(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
+            torch::Tensor w13_scales, torch::Tensor w2_scales,
+            torch::Tensor w13_global, torch::Tensor w2_global,
+            torch::Tensor topk_ids, torch::Tensor topk_weights,
+            torch::Tensor gate_up_partials, torch::Tensor activated,
+            torch::Tensor down_partials, torch::Tensor output) {
+  MOE_DISPATCH_SHAPE(decode_legacy_impl, input, w13, w2, w13_scales, w2_scales,
+                     w13_global, w2_global, topk_ids, topk_weights,
+                     gate_up_partials, activated, down_partials, output);
+}
+
+void decode(torch::Tensor input, torch::Tensor w13, torch::Tensor w2,
+            torch::Tensor w13_scales, torch::Tensor w2_scales,
+            torch::Tensor w13_global, torch::Tensor w2_global,
+            torch::Tensor topk_ids, torch::Tensor topk_weights,
+            torch::Tensor gate_up_partials, torch::Tensor activated,
+            torch::Tensor down_partials, torch::Tensor output,
+            torch::Tensor route_groups) {
+  MOE_DISPATCH_SHAPE(decode_impl, input, w13, w2, w13_scales, w2_scales,
+                     w13_global, w2_global, topk_ids, topk_weights,
+                     gate_up_partials, activated, down_partials, output,
+                     route_groups);
+}
+#undef MOE_DISPATCH_SHAPE
 
 void topk10_softmax(torch::Tensor logits, torch::Tensor topk_weights,
                     torch::Tensor topk_ids) {

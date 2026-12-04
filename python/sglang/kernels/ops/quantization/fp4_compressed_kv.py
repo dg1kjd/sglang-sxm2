@@ -7,6 +7,20 @@ from triton.language.extra import libdevice
 
 
 @triton.jit
+def round_e4m3_positive(x):
+    """Round positive fp32 values in [2**-9, 448] to E4M3FN, ties to even, as
+    ``.to(float8_e4m3fn).float()`` does. Software, so it also runs on Volta,
+    which Triton's float8e4nv cast does not support."""
+    bits = x.to(tl.int32, bitcast=True)
+    # Normals (>= 2**-6): keep 3 mantissa bits.
+    lsb = (bits >> 20) & 1
+    normal = ((bits + 0x7FFFF + lsb) & -1048576).to(tl.float32, bitcast=True)
+    # Subnormals: multiples of 2**-9.
+    subnormal = libdevice.rint(x * 512.0) * (1.0 / 512.0)
+    return tl.where(x < 2.0**-6, subnormal, normal)
+
+
+@triton.jit
 def fp4_quant_blocks(
     v,
     D: tl.constexpr,
@@ -18,7 +32,7 @@ def fp4_quant_blocks(
     amax = tl.max(tl.abs(vb), axis=1)
     if COMPRESSED_KV:
         scale = tl.minimum(tl.maximum(amax * (1.0 / 6.0), 2.0**-9), 448.0)
-        scale = scale.to(tl.float8e4nv).to(tl.float32)
+        scale = round_e4m3_positive(scale)
         s = tl.div_rn(vb, scale[:, None])
     else:
         amax = tl.maximum(amax, AMAX_FLOOR) * (1.0 / 6.0)

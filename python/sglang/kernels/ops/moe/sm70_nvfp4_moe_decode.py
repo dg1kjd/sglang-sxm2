@@ -1,9 +1,10 @@
-"""Small-batch Qwen3.8 NVFP4 MoE decode specialized for SM70."""
+"""Small-batch Qwen3.8 / Qwen4 NVFP4 MoE decode specialized for SM70."""
 
 from __future__ import annotations
 
 import logging
 import os
+from typing import NamedTuple
 
 import torch
 
@@ -18,6 +19,20 @@ logger = logging.getLogger(__name__)
 _SRC_PATH = sm70_csrc("sm70_nvfp4_moe_decode.cu")
 _EXT = None
 _LOAD_ATTEMPTED = False
+
+
+class _DecodeShape(NamedTuple):
+    top_k: int
+    intermediate: int
+    split_k: int
+    down_split_k: int
+
+
+# Keyed by hidden size; must match the Qwen38Tp4 / Qwen4Tp4 structs in the .cu.
+_DECODE_SHAPES = {
+    2560: _DecodeShape(top_k=10, intermediate=160, split_k=40, down_split_k=5),
+    2048: _DecodeShape(top_k=8, intermediate=128, split_k=32, down_split_k=4),
+}
 
 
 def sm70_nvfp4_moe_decode_enabled() -> bool:
@@ -69,12 +84,15 @@ def sm70_nvfp4_moe_decode(
     topk_ids: torch.Tensor,
     topk_weights: torch.Tensor,
 ) -> torch.Tensor:
-    """Run the exact TP4 M<=16/H=2560/I=160/top-k=10 decode shape."""
+    """Run one of the exact TP4 M<=16 decode shapes: Qwen3.8 (H=2560, I=160,
+    512 experts, top-10) or Qwen4-35B-A3B (H=2048, I=128, 256 experts, top-8)."""
     ext = _load_sm70_nvfp4_moe_decode_ops()
     if ext is None:
         raise RuntimeError("SM70 NVFP4 MoE decode extension is unavailable")
+    shape = _DECODE_SHAPES[hidden_states.shape[1]]
     batch_size = hidden_states.shape[0]
-    num_routes = batch_size * 10
+    num_routes = batch_size * shape.top_k
+    gate_up = 2 * shape.intermediate
     device = hidden_states.device
     # Must match vector_ok in decode(): the two-kernel path needs 16-byte operands
     # (w2_scales 8) and only per-route pre-activations; the fallback needs full scratch.
@@ -83,17 +101,21 @@ def sm70_nvfp4_moe_decode(
     ) and (w2_scales.data_ptr() % 8 == 0)
     if aligned:
         gate_up_partials = torch.empty(
-            (num_routes, 320), dtype=torch.float32, device=device
+            (num_routes, gate_up), dtype=torch.float32, device=device
         )
         activated = torch.empty((0,), dtype=torch.float16, device=device)
         down_partials = torch.empty((0,), dtype=torch.float32, device=device)
     else:
         gate_up_partials = torch.empty(
-            (40, num_routes, 320), dtype=torch.float32, device=device
+            (shape.split_k, num_routes, gate_up), dtype=torch.float32, device=device
         )
-        activated = torch.empty((num_routes, 160), dtype=torch.float16, device=device)
+        activated = torch.empty(
+            (num_routes, shape.intermediate), dtype=torch.float16, device=device
+        )
         down_partials = torch.empty(
-            (num_routes, 5, 2560), dtype=torch.float32, device=device
+            (num_routes, shape.down_split_k, hidden_states.shape[1]),
+            dtype=torch.float32,
+            device=device,
         )
     output = torch.empty_like(hidden_states)
     operands = (

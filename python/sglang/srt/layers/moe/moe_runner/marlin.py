@@ -117,8 +117,8 @@ def fused_experts_none_to_marlin(
             router_logits=topk_output.router_logits,
         )
 
-    # Qwen3.8 Flash Next's TP4 decode shape is too skinny for Marlin's
-    # block-padded grouped GEMM. Stream the existing Marlin pack on Volta.
+    # Qwen3.8 Flash Next's and Qwen4-35B-A3B's TP4 decode shapes are too skinny
+    # for Marlin's block-padded grouped GEMM. Stream the existing Marlin pack on Volta.
     # Speculative verification and draft extend can have up to four rows per
     # request. Only those modes may use the wider specialization.
     num_rows = hidden_states.shape[0]
@@ -132,14 +132,20 @@ def fused_experts_none_to_marlin(
         if mode is not None and (mode.is_target_verify() or mode.is_draft_extend_v2()):
             max_decode_rows = 16
     routed_scale = runner_config.routed_scaling_factor
+    # hidden -> (top_k, experts, w13 pack, w2 pack): Qwen3.8 and Qwen4 at TP4 only.
+    sm70_nvfp4_decode_shape = {
+        2560: (10, 512, (512, 160, 640), (512, 10, 5120)),
+        2048: (8, 256, (256, 128, 512), (256, 8, 4096)),
+    }.get(hidden_states.shape[-1])
     use_sm70_nvfp4_decode = (
-        hidden_states.dtype == torch.float16
+        sm70_nvfp4_decode_shape is not None
+        and hidden_states.dtype == torch.float16
         and hidden_states.ndim == 2
         and 1 <= num_rows <= max_decode_rows
-        and hidden_states.shape[1] == 2560
-        and tuple(topk_output.topk_ids.shape) == (hidden_states.shape[0], 10)
-        and tuple(quant_info.w13_qweight.shape) == (512, 160, 640)
-        and tuple(quant_info.w2_qweight.shape) == (512, 10, 5120)
+        and tuple(topk_output.topk_ids.shape)
+        == (hidden_states.shape[0], sm70_nvfp4_decode_shape[0])
+        and tuple(quant_info.w13_qweight.shape) == sm70_nvfp4_decode_shape[2]
+        and tuple(quant_info.w2_qweight.shape) == sm70_nvfp4_decode_shape[3]
         and quant_info.weight_bits == 4
         and quant_info.w13_qzeros is None
         and quant_info.w2_qzeros is None
@@ -150,7 +156,9 @@ def fused_experts_none_to_marlin(
         and quant_info.w13_global_scale is not None
         and quant_info.w2_global_scale is not None
         and quant_info.expert_map is None
-        and runner_config.num_experts == runner_config.num_local_experts == 512
+        and runner_config.num_experts
+        == runner_config.num_local_experts
+        == sm70_nvfp4_decode_shape[1]
         and runner_config.swiglu_limit is None
         and runner_config.activation == "silu"
         and runner_config.is_gated

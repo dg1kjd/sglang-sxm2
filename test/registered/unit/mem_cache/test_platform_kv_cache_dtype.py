@@ -1,4 +1,5 @@
-"""KV cache dtypes that out-of-tree platform plugins register."""
+"""KV cache dtype choices: the ones out-of-tree platform plugins register, and the
+built-in fp16 pool that overrides a checkpoint's FP8 KV."""
 
 import argparse
 import unittest
@@ -264,6 +265,42 @@ def _recording_pool(base, kind, built, *, stop=False):
                 raise _Built
 
     return RecordingPool
+
+
+
+class TestFp16KVCacheDtype(CustomTestCase):
+    """--kv-cache-dtype fp16/float16 keeps an fp16 pool for a checkpoint whose
+    kv_cache_quant_algo is FP8 ("auto" follows the checkpoint)."""
+
+    _FP8_KV_CHECKPOINT = SimpleNamespace(kv_cache_quant_algo="FP8")
+
+    def _resolve(self, name, quant_config, model_dtype):
+        return configure_kv_cache_dtype(
+            server_args_kv_cache_dtype=name,
+            quant_config=quant_config,
+            model_dtype=model_dtype,
+            is_draft_worker=False,
+            is_dflash=False,
+            speculative_draft_attention_backend=None,
+        )
+
+    def test_both_names_are_cli_choices(self):
+        self.assertIn("fp16", KV_CACHE_DTYPE_CHOICES)
+        self.assertIn("float16", KV_CACHE_DTYPE_CHOICES)
+
+    def test_overrides_an_fp8_kv_checkpoint_as_an_unquantized_pool(self):
+        # Backends skip the FP8 descale only for the "auto" label.
+        for name in ("fp16", "float16"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self._resolve(name, self._FP8_KV_CHECKPOINT, torch.float16),
+                    ("auto", torch.float16),
+                )
+
+    def test_not_labelled_auto_when_the_model_dtype_differs(self):
+        self.assertEqual(
+            self._resolve("fp16", None, torch.bfloat16), ("fp16", torch.float16)
+        )
 
 
 if __name__ == "__main__":

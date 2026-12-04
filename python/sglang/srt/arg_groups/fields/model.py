@@ -205,7 +205,9 @@ class Model(msgspec.Struct):
         Arg(
             help=(
                 'Data type for kv cache storage. "auto" will use model data type. '
-                '"bf16" or "bfloat16" for BF16 KV cache. "fp8_e5m2" and '
+                '"bf16" or "bfloat16" for BF16 KV cache. "fp16" or "float16" for '
+                "an FP16 KV cache even when the checkpoint asks for a quantized one "
+                '(an fp16 model then treats it as "auto"). "fp8_e5m2" and '
                 '"fp8_e4m3" are supported for CUDA 11.8+. "mxfp8" is supported '
                 'by the FA4 backend. "nvfp4" selects '
                 'the NVFP4 FP4 E2M1 KV cache recipe; "fp4_mx_block16" '

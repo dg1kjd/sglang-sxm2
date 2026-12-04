@@ -1830,7 +1830,7 @@ def _fused_kv_fp4_supported(x: torch.Tensor, head_dim: int) -> bool:
     if not x.is_cuda or head_dim & (head_dim - 1) or head_dim % 16:
         return False
     if _is_cuda:
-        return torch.cuda.get_device_capability(x.device) >= (8, 9)
+        return torch.cuda.get_device_capability(x.device) >= (7, 0)
     return is_gfx95_supported()
 
 

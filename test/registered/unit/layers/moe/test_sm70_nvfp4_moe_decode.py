@@ -97,8 +97,17 @@ def test_sm70_topk10_softmax_ties_and_signed_zero(dtype):
     torch.testing.assert_close(weights, expected_weights, rtol=2e-6, atol=3e-8)
 
 
-@pytest.mark.parametrize("batch_size", [1, 4])
-def test_sm70_nvfp4_moe_matches_dequantized_weights(batch_size):
+@pytest.mark.parametrize("batch_size", [1, 4, 12])
+@pytest.mark.parametrize(
+    "hidden,intermediate,top_k",
+    [(2560, 160, 10), (2048, 128, 8)],
+    ids=["qwen38", "qwen4"],
+)
+def test_sm70_nvfp4_moe_matches_dequantized_weights(
+    batch_size, hidden, intermediate, top_k
+):
+    """Qwen4's gate/up (N=256) is repacked in 256-column Marlin tiles, Qwen3.8's
+    (N=320) in 64-column tiles; both decode paths must read either pack correctly."""
     # Load the quantization package before gptq_kernels: imported first,
     # gptq_kernels pulls in the package, whose compressed-tensors MoE scheme
     # imports gptq_kernels again while it is half loaded.
@@ -144,16 +153,22 @@ def test_sm70_nvfp4_moe_matches_dequantized_weights(batch_size):
         )
         return packed, encoded, processed_global, dequant
 
-    w13, s13, g13, reference13 = make_weight(320, 2560)
-    w2, s2, g2, reference2 = make_weight(2560, 160)
-    x = torch.randn(batch_size, 2560, device=device, dtype=torch.float16)
-    ids = torch.rand(batch_size, experts, device=device).topk(10, dim=-1).indices.int()
+    w13, s13, g13, reference13 = make_weight(2 * intermediate, hidden)
+    w2, s2, g2, reference2 = make_weight(hidden, intermediate)
+    x = torch.randn(batch_size, hidden, device=device, dtype=torch.float16)
+    ids = torch.rand(batch_size, experts, device=device).topk(top_k, dim=-1)
+    ids = ids.indices.int()
     ids[:, -1] = -1  # Masked routes must not read stale partials.
-    weights = torch.softmax(torch.randn(batch_size, 10, device=device), dim=-1)
+    weights = torch.softmax(torch.randn(batch_size, top_k, device=device), dim=-1)
     output = sm70_nvfp4_moe_decode(x, w13, w2, s13, s2, g13, g2, ids, weights)
+    # Scales 8 bytes off 16-byte alignment take the four-kernel path.
+    buf = torch.empty(s13.numel() + 16, dtype=torch.uint8, device=device)
+    s13_off = buf[8 : 8 + s13.numel()].view(s13.shape)
+    s13_off.copy_(s13.view(torch.uint8))
+    legacy = sm70_nvfp4_moe_decode(x, w13, w2, s13_off, s2, g13, g2, ids, weights)
     reference = torch.zeros_like(x, dtype=torch.float32)
     for row in range(batch_size):
-        for route in range(9):
+        for route in range(top_k - 1):
             expert = int(ids[row, route])
             gate, up = (reference13[expert] @ x[row].float()).chunk(2)
             activated = (torch.nn.functional.silu(gate) * up).half().float()
@@ -166,6 +181,7 @@ def test_sm70_nvfp4_moe_matches_dequantized_weights(batch_size):
     relative_l2 = (output.float() - reference).norm() / reference.norm()
     assert relative_l2 < 0.003
     torch.testing.assert_close(output.float(), reference, rtol=0.02, atol=0.01)
+    assert torch.equal(legacy.view(torch.int16), output.view(torch.int16))
 
 
 _FUSED_EXPERTS = 32  # ids stay below this; 512 is still the kernel's invalid id

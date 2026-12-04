@@ -76,6 +76,13 @@ def configure_kv_cache_dtype(
         kv_cache_dtype = torch.float8_e4m3fn
     elif server_args_kv_cache_dtype in ("bf16", "bfloat16"):
         kv_cache_dtype = torch.bfloat16
+    elif server_args_kv_cache_dtype in ("fp16", "float16"):
+        # An fp16 pool even when the checkpoint asks for a quantized KV cache
+        # (kv_cache_quant_algo), which "auto" would follow.
+        kv_cache_dtype = torch.float16
+        if model_dtype == torch.float16:
+            # "auto" is the tag for an unquantized pool; backends gate descale on it.
+            kv_cache_dtype_str = "auto"
     elif server_args_kv_cache_dtype in ("nvfp4", "fp4_mx_block16", "fp4_e4m3_block16"):
         if hasattr(torch, "float4_e2m1fn_x2"):
             kv_cache_dtype = torch.float4_e2m1fn_x2

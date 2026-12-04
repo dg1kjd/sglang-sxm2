@@ -23,7 +23,8 @@ CUDA graph replays with the buffers back in their initial state.
 Row counts beyond ``_FUSED_MIX_MAX_ROWS`` (prefill) keep the
 torch.compile path, which uses proper GEMM kernels.
 
-V100 uses a separate two-kernel decode path for Qwen's exact HC shape.  The
+V100 uses a separate two-kernel decode path for the exact HC shapes of Qwen3.8
+Flash Next and Qwen4-35B-A3B (``LOWRANK_BY_WIDTH``).  The
 first kernel replaces cuBLAS's split-K down GEMV and fuses SiLU; the second
 computes the up projection by hidden coordinate and fuses sigmoid-mul-mean.
 This avoids both split-K reduction and pointwise launches without global
@@ -43,6 +44,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.elementwise.sm70_hc_mix import LOWRANK_BY_WIDTH
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_npu
 
@@ -135,8 +137,7 @@ def sm70_hc_down_gemv_silu(
         hc_count == 4
         and x.ndim == 2
         and x.shape[0] in (1, 2, 4)
-        and x.shape[1] == 10240
-        and w_down.shape == (320, 10240)
+        and w_down.shape == (LOWRANK_BY_WIDTH.get(x.shape[1]), x.shape[1])
         and x.data_ptr() % 16 == 0
         and w_down.data_ptr() % 16 == 0
         and envs.SGLANG_SM70_HC_NATIVE.get()
@@ -184,9 +185,9 @@ def sm70_hc_down_gemv_silu_supported(
         and w_up.dtype == torch.float16
         and x.dim() == 2
         and 1 <= x.shape[0] <= _SM70_MAX_MIX_ROWS
-        and x.shape[1] == 10240
-        and w_down.shape == (320, 10240)
-        and w_up.shape == (10240, 320)
+        and x.shape[1] in LOWRANK_BY_WIDTH
+        and w_down.shape == (LOWRANK_BY_WIDTH[x.shape[1]], x.shape[1])
+        and w_up.shape == (x.shape[1], LOWRANK_BY_WIDTH[x.shape[1]])
         and x.is_contiguous()
         and w_down.is_contiguous()
         and w_up.is_contiguous()
@@ -268,12 +269,12 @@ def sm70_hc_up_gemv_reduce(
 ) -> torch.Tensor:
     if (
         hc_count == 4
-        and hidden_size == 2560
         and x.ndim == 2
         and x.shape[0] in (1, 2, 4)
-        and x.shape[1] == 10240
-        and activated_down.shape == (x.shape[0], 320)
-        and w_up.shape == (10240, 320)
+        and x.shape[1] == 4 * hidden_size
+        and x.shape[1] in LOWRANK_BY_WIDTH
+        and activated_down.shape == (x.shape[0], LOWRANK_BY_WIDTH[x.shape[1]])
+        and w_up.shape == (x.shape[1], LOWRANK_BY_WIDTH[x.shape[1]])
         and activated_down.data_ptr() % 16 == 0
         and w_up.data_ptr() % 16 == 0
         and envs.SGLANG_SM70_HC_NATIVE.get()

@@ -163,6 +163,7 @@ class GatedResidual(nn.Module):
             self._mix_flydsl_weight_key = None
 
         self._split_combine_ok = False
+        self._sm70_gate_ok = False
         self._gate_stream = None
         if use_combine:
             self.block_inject_weight = nn.Linear(
@@ -187,6 +188,9 @@ class GatedResidual(nn.Module):
                 and vecs % (8 * 160) == 0
                 and (self.hidden_size // 8) % (vecs // 8) == 0
             )
+            # The SM70 mix computes the split gate dots itself; gate_supported
+            # admits only the shapes it was built for.
+            self._sm70_gate_ok = envs.SGLANG_HC_COMBINE_SPLIT.get()
             if (
                 self.hc_count == 4
                 and self.hidden_size == 2560
@@ -294,7 +298,7 @@ class GatedResidual(nn.Module):
                 hc_down_with_gate,
             )
 
-            if self._split_combine_ok and gate_supported(
+            if self._sm70_gate_ok and gate_supported(
                 hyper_input_normed, self.block_inject_weight.weight
             ):
                 activated_mix_weight_down_out, gate_partials = hc_down_with_gate(

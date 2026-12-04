@@ -1,4 +1,4 @@
-"""Native FP16 projections for the measured Qwen3.8 TP4 and GLM-5.3-Flash TP8 shapes."""
+"""Native FP16 projections for the measured Qwen3.8 TP4, Qwen4-35B-A3B TP4 and GLM-5.3-Flash TP8 shapes."""
 
 import torch
 
@@ -26,6 +26,17 @@ _CONFIGS = {
     (4096, 1536): (64, 16, 8),
     (2048, 4096): (64, 32, 8),
     (2048, 1536): (128, 16, 8),
+    # Qwen4-35B-A3B TP4: router and shared expert gate_up, GDN b/a, shared expert down,
+    # shared expert gate, QSA indexer, GDN qkvz, QSA qkv, out/o_proj. Swept on V100
+    # against cuBLAS at M=1.
+    (256, 2048): (256, 32, 8),
+    (16, 2048): (64, 32, 8),
+    (2048, 128): (256, 8, 4),
+    (1, 2048): (128, 32, 8),
+    (640, 2048): (64, 32, 8),
+    (3072, 2048): (256, 16, 8),
+    (2560, 2048): (128, 32, 8),
+    (2048, 1024): (128, 32, 8),
 }
 
 # GLM verify and draft-extend rows (2-4) reuse the one-row config through the
@@ -63,7 +74,7 @@ def supported(x: torch.Tensor, weight: torch.Tensor, bias=None) -> bool:
                 x.shape[0] == 1
                 and (
                     tuple(weight.shape) in _CONFIGS
-                    or (weight.shape[1] == 2560 and weight.shape[0] >= 32768)
+                    or (weight.shape[1] in (2048, 2560) and weight.shape[0] >= 32768)
                 )
             )
             or tuple(weight.shape) in _ROW_EXACT

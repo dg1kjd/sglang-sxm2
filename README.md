@@ -23,7 +23,7 @@ SXM2 (NVLink) is only needed for speed. Any set of 32 GB V100s should work, PCIe
 | **[Hy4-flash](docs/v100/Hy4-flash.md)**, 220B MoE, NVFP4, DFly | 8× V100 32 GB | 262k | New. Fast tool-call turns over the full 262k context, image and video input. Still being evaluated against GLM-5.3-Flash |
 | **[MiniMax-H3](docs/v100/MiniMax-H3.md)**, video + audio | 4× V100 32 GB | 4–15 s clips | Text-to-video, keyframes, reference image/video/audio |
 | **[SenseNova-Loop-9B](docs/v100/SenseNova-Loop-9B.md)**, 9B looped, fp16 *(experimental)* | 4× V100 32 GB | 262k | Experimental. A small model with image input, 12 parallel requests per 4 GPUs. With 8 GPUs, `SENSENOVA_DP=2` runs a second copy |
-| **[Qwen4-35B-A3B](docs/v100/Qwen4-35B-A3B.md)**, 35B MoE (3B active), official BF16, MTP *(day-0)* | 4× V100 32 GB | 1M | New, day-0. Text only. The full 1M context on four cards, ~154 tok/s with MTP |
+| **[Qwen4-35B-A3B](docs/v100/Qwen4-35B-A3B.md)**, 35B MoE (3B active), official BF16 or NVFP4, MTP *(day-0)* | 4× V100 32 GB | 1M | New, day-0. Text only. The full 1M context on four cards, ~250 tok/s with MTP (NVFP4), ~200 (BF16) |
 
 Each model page has the full measurements, the exact launch recipe, and why each flag has its value. Other models may load, but they are untested here.
 
@@ -106,8 +106,8 @@ A 9B model that runs layers 4–27 twice for each token. It runs in fp16 on 4 GP
 ## Requirements
 
 - **GPUs:** V100 with **32 GB**. SXM2 with NVLink is the measured setup. PCIe V100s run the same scripts, slower; GLM and Qwen need the interconnect switches under "PCIe V100s" on their pages.
-- **Host RAM:** GLM ~23 GB, up to ~29 GB with images. Hy4 ~38 GB, up to ~4 GB more with images. Qwen ~84 GB (PLE table and host KV tier), so plan for 96 GB. Qwen4 ~86 GiB (BF16 PLE table and host KV tier). DeepSeek ~300 GiB (Engram on 1 GiB hugepages plus pinned expert spill). SenseNova ~15 GB. Each model page has the breakdown.
-- **Disk:** GLM 189 GiB, Hy4 150 GiB, Qwen 99 GiB, Qwen4 106 GiB, DeepSeek 475 GiB, SenseNova 18 GiB, MiniMax-H3 196 GiB.
+- **Host RAM:** GLM ~23 GB, up to ~29 GB with images. Hy4 ~38 GB, up to ~4 GB more with images. Qwen ~84 GB (PLE table and host KV tier), so plan for 96 GB. Qwen4 ~105 GiB in BF16, ~140 GiB in NVFP4 (PLE table and host KV tier). DeepSeek ~300 GiB (Engram on 1 GiB hugepages plus pinned expert spill). SenseNova ~15 GB. Each model page has the breakdown.
+- **Disk:** GLM 189 GiB, Hy4 150 GiB, Qwen 99 GiB, Qwen4 106 GiB (NVFP4 43 GiB), DeepSeek 475 GiB, SenseNova 18 GiB, MiniMax-H3 196 GiB.
 - **CUDA 12.8 or 12.9.** CUDA 13 dropped Volta. The installer uses one that is installed, or installs 12.8 from NVIDIA's apt repository. That repository has no CUDA 12 for Ubuntu 26.04: install 12.9 there with NVIDIA's runfile (toolkit only) first.
 - **GCC ≤ 14** with a working `cc1plus`. CUDA 12.9 rejects GCC 15, which many distros now default to.
 - **Python 3.12**, Linux. `ffmpeg` and `ffprobe` for MiniMax-H3.
@@ -153,6 +153,8 @@ Checkpoints live in `MODELS_DIR` (default `~/models`) under the directory names 
 
 **Upgrading, Qwen3.8: the first launch after this update deletes the model's pages in the disk tier (`~/hicache_storage`) once, so its first long prompts prefill cold. Older scripts missed the page file names SGLang has used since 2026-11 and could keep pages written under other weights, such as RadixArk's.**
 
+**Upgrading, Qwen4: the host KV tier is now 1.2× the GPU KV pool. It was 8 GiB per GPU, and a prompt near 1M tokens could fail with "Prefill out of memory". Host RAM use rises with it; the model page has the numbers.**
+
 One language model at a time. All of them bind `0.0.0.0:11435` (`SGLANG_V100_HOST`, `SGLANG_V100_PORT`). The first launch compiles JIT kernels for several minutes.
 
 ```bash
@@ -177,6 +179,10 @@ FLASH_NEXT_MODEL=~/models/Qwen3.8-Flash-Next-NVFP4-QAD bash scripts/serve_qwen38
 hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920 \
   --local-dir ~/models/Qwen4-35B-A3B
 QWEN4_MODEL=~/models/Qwen4-35B-A3B bash scripts/serve_qwen4_35b_a3b_v100.sh
+# or local-inference-lab's NVFP4 export: ~250 tok/s with `mtp`, full 1M context
+hf download local-inference-lab/Qwen4-35B-A3B-NVFP4 --revision 42496ec4a707b56858943534cf3cd5b5aab93f15 \
+  --exclude "*.py" --local-dir ~/models/Qwen4-35B-A3B-NVFP4
+QWEN4_MODEL=~/models/Qwen4-35B-A3B-NVFP4 bash scripts/serve_qwen4_35b_a3b_v100.sh mtp
 
 # DeepSeek-V4.1-Flash, 8 GPUs (reserve 1 GiB hugepages and turn MGLRU off first, see its page)
 hf download deepseek-ai/DeepSeek-V4.1-Flash --revision dba1be0a40aa45a94ad051997016db3960a90277 \
