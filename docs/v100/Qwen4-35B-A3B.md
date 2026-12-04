@@ -20,7 +20,7 @@ hf download local-inference-lab/Qwen4-35B-A3B-NVFP4 \
 export QWEN4_MODEL=~/models/Qwen4-35B-A3B-NVFP4
 ```
 
-Or set `SGLANG_V100_FETCH_WEIGHTS=1` when you start the serve script: it downloads the BF16 revision into the model directory if that does not exist yet, and checks every file's size and safetensors header before the first load.
+Or set `SGLANG_V100_FETCH_WEIGHTS=1` when you start the serve script: it downloads the pinned revision into the model directory (the NVFP4 export when the directory name contains NVFP4, else the BF16 checkpoint) if that does not exist yet, and checks every file's size and safetensors header before the first load.
 
 | | |
 |---|---|

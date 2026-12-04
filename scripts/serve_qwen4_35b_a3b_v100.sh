@@ -34,7 +34,9 @@ MODEL="${QWEN4_MODEL:-}"
 [[ -n "$MODEL" ]] || { echo "set QWEN4_MODEL to the Qwen/Qwen4-35B-A3B download" >&2; exit 1; }
 # SGLANG_V100_FETCH_WEIGHTS=1: download the tested checkpoint (scripts/v100_weights.json) when QWEN4_MODEL does not exist.
 if [[ ! -e "$MODEL" && "${SGLANG_V100_FETCH_WEIGHTS:-0}" == 1 ]]; then
-  "$VENV/bin/python" -I "$REPO/scripts/fetch_weights_v100.py" qwen4 "$MODEL"
+  # A directory name with NVFP4 fetches local-inference-lab's NVFP4 export, any other Qwen's BF16 checkpoint.
+  _fetch=qwen4; [[ "$(basename "$MODEL")" == *NVFP4* ]] && _fetch=qwen4-nvfp4
+  "$VENV/bin/python" -I "$REPO/scripts/fetch_weights_v100.py" "$_fetch" "$MODEL"
 fi
 [[ -f "$MODEL/config.json" ]] || { echo "no config.json at $MODEL" >&2; exit 1; }
 [[ -f "$MODEL/tokenizer-compat/tokenizer.json" ]] || { echo "no tokenizer-compat/ at $MODEL" >&2; exit 1; }

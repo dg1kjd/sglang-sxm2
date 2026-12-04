@@ -138,7 +138,7 @@ The image builds the same stack from source. No pre-built image is published. Yo
 
 ```bash
 docker compose -f docker/v100-compose.yaml build glm53  # about an hour; one image for all models
-docker compose -f docker/v100-compose.yaml up glm53     # or hy4, qwen38, dsv41, sensenova, h3
+docker compose -f docker/v100-compose.yaml up glm53     # or hy4, qwen38, qwen4, dsv41, sensenova, h3
 ```
 
 Checkpoints live in `MODELS_DIR` (default `~/models`) under the directory names used in [Run](#run). A missing one is downloaded there at the first start, at the tested revision, after a check that the disk has room ([sizes](#requirements)). With `sudo`, give variables after it (`sudo MODELS_DIR=$HOME/models docker compose ...`): sudo drops your environment, and its `~` is `/root`. DeepSeek-V4.1-Flash still needs the 1 GiB hugepages reserved on the host. [INSTALL.md](docs/v100/INSTALL.md#docker) has the details.

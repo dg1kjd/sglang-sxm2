@@ -4,6 +4,7 @@
 #   docker compose -f docker/v100-compose.yaml build glm53    # one image for all; ~1 h
 #   docker compose -f docker/v100-compose.yaml up glm53
 #   docker compose -f docker/v100-compose.yaml up qwen38
+#   docker compose -f docker/v100-compose.yaml up qwen4
 #   docker compose -f docker/v100-compose.yaml up dsv41
 #   docker compose -f docker/v100-compose.yaml up hy4
 #   docker compose -f docker/v100-compose.yaml up sensenova
@@ -83,6 +84,25 @@ services:
       # PCIe cards without NVLink: SGLANG_CUSTOM_AR_ALLOW_PCIE=1.
       SGLANG_CUSTOM_AR_ALLOW_PCIE: ${SGLANG_CUSTOM_AR_ALLOW_PCIE:-0}
       FLASH_NEXT_EXTRA_ARGS: ${FLASH_NEXT_EXTRA_ARGS:-}
+
+  qwen4:
+    <<: *v100
+    profiles: [qwen4]
+    command: [qwen4, mtp]
+    # NUMA placement of the 1 GiB hugepage host tables, as for qwen38.
+    cap_add: [SYS_NICE]
+    environment:
+      <<: *env
+      # local-inference-lab's NVFP4 export; QWEN4_CHECKPOINT=Qwen4-35B-A3B serves Qwen's BF16 checkpoint.
+      # The automatic download fetches the NVFP4 export for a directory name with NVFP4, else BF16.
+      QWEN4_MODEL: /models/${QWEN4_CHECKPOINT:-Qwen4-35B-A3B-NVFP4}
+      QWEN4_GPUS: ${QWEN4_GPUS:-0,1,2,3}
+      # Empty means the script's default.
+      QWEN4_VISION: ${QWEN4_VISION:-}
+      QWEN4_HICACHE_RATIO: ${QWEN4_HICACHE_RATIO:-}
+      SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR: /root/.cache/hicache_storage
+      SGLANG_CUSTOM_AR_ALLOW_PCIE: ${SGLANG_CUSTOM_AR_ALLOW_PCIE:-0}
+      QWEN4_EXTRA_ARGS: ${QWEN4_EXTRA_ARGS:-}
 
   dsv41:
     <<: *v100

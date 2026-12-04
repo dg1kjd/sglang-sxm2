@@ -43,5 +43,11 @@
     "repo": "Qwen/Qwen4-35B-A3B",
     "revision": "849378c8db0d4537b7c6731738147378729d8920",
     "dir": "Qwen4-35B-A3B"
+  },
+  "qwen4-nvfp4": {
+    "repo": "local-inference-lab/Qwen4-35B-A3B-NVFP4",
+    "revision": "42496ec4a707b56858943534cf3cd5b5aab93f15",
+    "dir": "Qwen4-35B-A3B-NVFP4",
+    "exclude": ["*.py"]
   }
 }

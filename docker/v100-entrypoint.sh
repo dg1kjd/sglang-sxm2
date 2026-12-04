@@ -4,6 +4,7 @@
 #
 #   glm53            GLM-5.3-Flash, 8 GPUs, port 11435   (GLM53_MODEL)
 #   qwen38 [mtp|target]
+#   qwen4 [mtp|target]
 #                    Qwen3.8-Flash-Next, 4 GPUs, 11435   (FLASH_NEXT_MODEL)
 #   dsv41            DeepSeek-V4.1-Flash, 8 GPUs, 11435  (MODEL_PATH)
 #   hy4              Hy4-flash, 8 GPUs, 11435            (HY4_MODEL)
@@ -30,6 +31,10 @@ case "${1:-}" in
     shift; smoke
     [[ $# -gt 0 ]] || set -- mtp
     exec bash scripts/serve_qwen38_flash_next_nvfp4_v100.sh "$@" ;;
+  qwen4)
+    shift; smoke
+    [[ $# -gt 0 ]] || set -- mtp
+    exec bash scripts/serve_qwen4_35b_a3b_v100.sh "$@" ;;
   dsv41)
     shift; smoke
     exec bash scripts/serve_dsv41_v100.sh "$@" ;;
