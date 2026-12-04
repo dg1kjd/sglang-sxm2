@@ -349,11 +349,12 @@ decode_partial_kernel(const __half* __restrict__ q,
   }
 }
 
-// Split-KV QSA decode for the TP4 H6/Hkv1/D256 layout.  Unlike the generic
+// Split-KV QSA decode for the TP4 Hkv1/D256 layouts: Group query heads per
+// KV head (6 for Qwen3.8-Flash-Next, 4 for Qwen4-35B-A3B).  Unlike the generic
 // fallback, this resolves the selected logical positions while loading the
-// cache and keeps K/V shared by all six query heads.  No FP16 compact-KV
+// cache and keeps K/V shared by all Group query heads.  No FP16 compact-KV
 // scratch is written or read.
-template <typename KV, bool Compressed>
+template <typename KV, bool Compressed, int Group>
 __global__ void __launch_bounds__(kThreads, 1)
 qsa_decode_partial_kernel(
     const __half* __restrict__ q, const KV* __restrict__ k_cache,
@@ -365,6 +366,7 @@ qsa_decode_partial_kernel(
     const int max_splits, const int min_tokens_per_split,
     const float score_scale, __half* __restrict__ partial_o,
     float* __restrict__ partial_lse) {
+  static_assert(Group >= 1 && Group * 32 <= kThreads, "one compute warp per query head");
   const int split_id = blockIdx.y;
   const int seq_id = blockIdx.z;
   const int seq_len = seq_lens[seq_id];
@@ -384,9 +386,9 @@ qsa_decode_partial_kernel(
 
   __shared__ __half ks[kSmemKV];
   __shared__ __half vs[kSmemKV];
-  __shared__ __half qs[kGroup * kDim];
-  __shared__ float scores[kGroup * kBlockN];
-  __shared__ __half probs[kGroup * kBlockN];
+  __shared__ __half qs[Group * kDim];
+  __shared__ float scores[Group * kBlockN];
+  __shared__ __half probs[Group * kBlockN];
   __shared__ int slots[kBlockN];
 
   const int* selected_row = indices + (int64_t)seq_id * index_stride;
@@ -405,12 +407,12 @@ qsa_decode_partial_kernel(
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const bool is_compute_warp = warp < kGroup;
+  const bool is_compute_warp = warp < Group;
   const int req_index = req_indices[seq_id];
   const float scale_log2 = score_scale * kLog2E;
 
-  for (int i = tid; i < kGroup * kDim; i += kThreads) {
-    qs[i] = q[(int64_t)seq_id * kGroup * kDim + i];
+  for (int i = tid; i < Group * kDim; i += kThreads) {
+    qs[i] = q[(int64_t)seq_id * Group * kDim + i];
   }
 
   // Each compute warp owns one query head. Thread-local arrays indexed by
@@ -548,7 +550,7 @@ qsa_decode_partial_kernel(
     const float inv_l = l_row > 0.f ? 1.f / l_row : 0.f;
     __half* out_row =
         partial_o +
-        (((int64_t)seq_id * max_splits + split_id) * kGroup + r) * kDim;
+        (((int64_t)seq_id * max_splits + split_id) * Group + r) * kDim;
 #pragma unroll
     for (int j = 0; j < kPairsPerLane; ++j) {
       out_row[2 * (lane + j * 32)] =
@@ -557,7 +559,7 @@ qsa_decode_partial_kernel(
           __float2half_rn(o_acc[2 * j + 1] * inv_l);
     }
     if (lane == 0) {
-      partial_lse[((int64_t)seq_id * max_splits + split_id) * kGroup + r] =
+      partial_lse[((int64_t)seq_id * max_splits + split_id) * Group + r] =
           l_row > 0.f
               ? __log2f(l_row) + m_row * scale_log2
               : -1.0e30f;
@@ -758,12 +760,12 @@ qsa_indexer_grouped_kernel(
 }
 
 // QSA chunk-prefill for the exact TP4 full-attention shape.  One CTA owns one
-// query token and evaluates all six GQA heads together, so every selected FP8
+// query token and evaluates all Group GQA heads together (6 or 4), so every selected FP8
 // K/V row is fetched and decoded once instead of once per query head.  The
 // logical QSA indices are resolved through req_to_token in the load phase;
 // this avoids materializing and converting the entire accumulated context on
 // every 8K serving chunk.
-template <typename KV>
+template <typename KV, int Group>
 __global__ void __launch_bounds__(kThreads, 1)
 qsa_prefill_kernel(const __half* __restrict__ q,
                    const KV* __restrict__ k_cache,
@@ -785,26 +787,26 @@ qsa_prefill_kernel(const __half* __restrict__ q,
 
   __shared__ __half ks[kSmemKV];
   __shared__ __half vs[kSmemKV];
-  __shared__ __half qs[kGroup * kDim];
-  __shared__ float scores[kGroup * kBlockN];
-  __shared__ __half probs[kGroup * kBlockN];
+  __shared__ __half qs[Group * kDim];
+  __shared__ float scores[Group * kBlockN];
+  __shared__ __half probs[Group * kBlockN];
   __shared__ int slots[kBlockN];
 
   const int tid = threadIdx.x;
   const int warp = tid >> 5;
   const int lane = tid & 31;
-  const bool is_compute_warp = warp < kGroup;
+  const bool is_compute_warp = warp < Group;
   const float scale_log2 = score_scale * kLog2E;
 
-  for (int i = tid; i < kGroup * kDim; i += kThreads) {
-    qs[i] = q[(int64_t)query * kGroup * kDim + i];
+  for (int i = tid; i < Group * kDim; i += kThreads) {
+    qs[i] = q[(int64_t)query * Group * kDim + i];
   }
 
-  float m_row[kGroup];
-  float l_row[kGroup];
-  float o_acc[kGroup][kAccPerLane];
+  float m_row[Group];
+  float l_row[Group];
+  float o_acc[Group][kAccPerLane];
 #pragma unroll
-  for (int r = 0; r < kGroup; ++r) {
+  for (int r = 0; r < Group; ++r) {
     m_row[r] = -1.0e30f;
     l_row[r] = 0.f;
   }
@@ -923,7 +925,7 @@ qsa_prefill_kernel(const __half* __restrict__ q,
     const int r = warp;
     const float inv_l = l_row[r] > 0.f ? 1.f / l_row[r] : 0.f;
     __half* out_row =
-        output + ((int64_t)query * kGroup + r) * kDim;
+        output + ((int64_t)query * Group + r) * kDim;
 #pragma unroll
     for (int j = 0; j < kPairsPerLane; ++j) {
       out_row[2 * (lane + j * 32)] =
@@ -982,8 +984,9 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
   using namespace sm70_longctx;
   c10::cuda::CUDAGuard guard(q.device());
   TORCH_CHECK(q.scalar_type() == torch::kHalf && q.dim() == 3 &&
-                  q.size(1) == kGroup && q.size(2) == kDim,
-              "sm70_qsa_decode expects FP16 Q [batch,6,256]");
+                  (q.size(1) == 6 || q.size(1) == 4) && q.size(2) == kDim,
+              "sm70_qsa_decode expects FP16 Q [batch,6 or 4,256]");
+  const int64_t group = q.size(1);
   const bool is_e5m2 = k_cache.scalar_type() == torch::kUInt8;
   const bool is_fp16 = k_cache.scalar_type() == torch::kHalf;
   TORCH_CHECK((is_e5m2 || is_fp16) &&
@@ -1006,13 +1009,13 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
   TORCH_CHECK(partial_o.scalar_type() == torch::kHalf &&
                   partial_o.dim() == 4 && partial_o.size(0) == q.size(0) &&
                   partial_o.size(1) == max_splits &&
-                  partial_o.size(2) == kGroup && partial_o.size(3) == kDim,
+                  partial_o.size(2) == group && partial_o.size(3) == kDim,
               "sm70_qsa_decode partial output has the wrong shape");
   TORCH_CHECK(partial_lse.scalar_type() == torch::kFloat &&
                   partial_lse.dim() == 3 &&
                   partial_lse.size(0) == q.size(0) &&
                   partial_lse.size(1) == max_splits &&
-                  partial_lse.size(2) == kGroup,
+                  partial_lse.size(2) == group,
               "sm70_qsa_decode partial LSE has the wrong shape");
   const int* positions = nullptr;
   const int index_stride = indices.size(1);
@@ -1027,9 +1030,10 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
   }
   auto stream = at::cuda::getCurrentCUDAStream();
   const dim3 grid(1, (unsigned int)max_splits, (unsigned int)q.size(0));
-  const auto launch = [&](auto type, auto compressed) {
+  const auto launch_group = [&](auto type, auto compressed, auto group_c) {
     using KV = decltype(type);
-    qsa_decode_partial_kernel<KV, decltype(compressed)::value>
+    qsa_decode_partial_kernel<KV, decltype(compressed)::value,
+                              decltype(group_c)::value>
         <<<grid, kThreads, 0, stream>>>(
             reinterpret_cast<const __half*>(q.data_ptr()),
             reinterpret_cast<const KV*>(k_cache.data_ptr()),
@@ -1040,6 +1044,10 @@ void sm70_qsa_decode(torch::Tensor q, torch::Tensor k_cache,
             (int)min_tokens_per_split, (float)softmax_scale,
             reinterpret_cast<__half*>(partial_o.data_ptr()),
             partial_lse.data_ptr<float>());
+  };
+  const auto launch = [&](auto type, auto compressed) {
+    if (group == 6) launch_group(type, compressed, std::integral_constant<int, 6>{});
+    else launch_group(type, compressed, std::integral_constant<int, 4>{});
   };
   if (is_e5m2) {
     if (positions) launch(uint8_t{}, std::true_type{});
@@ -1115,8 +1123,8 @@ void sm70_qsa_prefill(torch::Tensor q, torch::Tensor k_cache,
   using namespace sm70_longctx;
   c10::cuda::CUDAGuard guard(q.device());
   TORCH_CHECK(q.scalar_type() == torch::kHalf && q.dim() == 3 &&
-                  q.size(1) == kGroup && q.size(2) == kDim,
-              "sm70_qsa_prefill expects FP16 Q [tokens,6,256]");
+                  (q.size(1) == 6 || q.size(1) == 4) && q.size(2) == kDim,
+              "sm70_qsa_prefill expects FP16 Q [tokens,6 or 4,256]");
   const bool is_e5m2 = k_cache.scalar_type() == torch::kUInt8;
   TORCH_CHECK((is_e5m2 || k_cache.scalar_type() == torch::kHalf) &&
                   v_cache.scalar_type() == k_cache.scalar_type() &&
@@ -1137,7 +1145,7 @@ void sm70_qsa_prefill(torch::Tensor q, torch::Tensor k_cache,
               "sm70_qsa_prefill output must match Q");
   auto stream = at::cuda::getCurrentCUDAStream();
   if (is_e5m2) {
-    qsa_prefill_kernel<uint8_t><<<q.size(0), kThreads, 0, stream>>>(
+    (q.size(1) == 6 ? qsa_prefill_kernel<uint8_t, 6> : qsa_prefill_kernel<uint8_t, 4>)<<<q.size(0), kThreads, 0, stream>>>(
         reinterpret_cast<const __half*>(q.data_ptr()),
         k_cache.data_ptr<uint8_t>(), v_cache.data_ptr<uint8_t>(),
         req_to_token.data_ptr<int>(), req_indices.data_ptr<int>(),
@@ -1145,7 +1153,7 @@ void sm70_qsa_prefill(torch::Tensor q, torch::Tensor k_cache,
         (int)req_to_token.size(1), (int)indices.size(1),
         (float)softmax_scale, reinterpret_cast<__half*>(output.data_ptr()));
   } else {
-    qsa_prefill_kernel<__half><<<q.size(0), kThreads, 0, stream>>>(
+    (q.size(1) == 6 ? qsa_prefill_kernel<__half, 6> : qsa_prefill_kernel<__half, 4>)<<<q.size(0), kThreads, 0, stream>>>(
         reinterpret_cast<const __half*>(q.data_ptr()),
         reinterpret_cast<const __half*>(k_cache.data_ptr()),
         reinterpret_cast<const __half*>(v_cache.data_ptr()),

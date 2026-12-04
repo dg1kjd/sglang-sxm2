@@ -18,7 +18,7 @@ from NVIDIA's apt repository, and builds into the venv of step 2
 ### Hardware
 
 - V100 32 GB: eight for GLM-5.3-Flash, Hy4-flash and DeepSeek-V4.1-Flash, four
-  for Qwen3.8-Flash-Next, SenseNova-Loop-9B (per copy) and MiniMax-H3. SXM2
+  for Qwen3.8-Flash-Next, Qwen4-35B-A3B, SenseNova-Loop-9B (per copy) and MiniMax-H3. SXM2
   with NVLink is the measured setup. PCIe cards are not measured; the GLM,
   Qwen and Hy4 pages say which switches they need.
 - Host RAM and disk depend on the model. The README's Requirements section
@@ -215,7 +215,7 @@ pip install --force-reinstall --no-deps nvidia-nccl-cu12==2.27.5
 Each model page has its download command and checkpoint notes:
 [GLM-5.3-Flash](GLM-5.3-Flash.md), [Qwen3.8-Flash-Next](Qwen3.8-Flash-Next.md),
 [DeepSeek-V4.1-Flash](DeepSeek-V4.1-Flash.md), [Hy4-flash](Hy4-flash.md),
-[SenseNova-Loop-9B](SenseNova-Loop-9B.md), [MiniMax-H3](MiniMax-H3.md).
+[Qwen4-35B-A3B](Qwen4-35B-A3B.md), [SenseNova-Loop-9B](SenseNova-Loop-9B.md), [MiniMax-H3](MiniMax-H3.md).
 The commands pin the revision the serve scripts are tested with; all of them
 are listed in `scripts/v100_weights.json`.
 
@@ -283,7 +283,7 @@ changing `--mem-fraction-static`, the prefill chunk size, or the KV dtype. The
 scripts take Python from `SGLANG_V100_VENV` (default `~/sglang-v100-venv`); if
 that has none, from the active venv or conda env.
 
-Raise the locked-memory limit before serving Qwen3.8-Flash-Next. Its host KV
+Raise the locked-memory limit before serving Qwen3.8-Flash-Next or Qwen4-35B-A3B. Their host KV
 tier (about 12 GiB per GPU) is pinned and then locked with `mlock`, and the
 default limit of 8 MiB refuses the lock. The engine still runs (it logs
 `mlock of a ... pinned host buffer failed`), but the kernel then keeps scanning

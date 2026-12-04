@@ -1,0 +1,30 @@
+# Build context for docker/v100.Dockerfile. Docker reads this file instead of
+# the root .dockerignore, which links to .gitignore. Docker anchors a bare
+# pattern at the context root, so .gitignore's `*.so` or `__pycache__/` miss
+# python/**: local kernel builds, caches and stale bytecode reached the image.
+# Send only what the Dockerfile reads, and drop build outputs and caches at
+# any depth.
+*
+!CREDITS.md
+!LICENSE
+!NOTICE
+!docker/v100-entrypoint.sh
+!docker/v100-licenses/
+!patches/
+!proto/
+!python/
+!requirements.txt
+!rust/
+!scripts/
+
+**/__pycache__/
+**/*.py[cod]
+**/*.so
+**/*.egg-info/
+**/.pytest_cache/
+**/.ruff_cache/
+**/.mypy_cache/
+**/.longbench_cache/
+**/.tokenizer_cache/
+**/target/
+python/sglang/_version.py

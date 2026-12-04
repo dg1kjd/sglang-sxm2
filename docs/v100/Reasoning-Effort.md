@@ -1,6 +1,6 @@
 # Reasoning effort
 
-GLM-5.3-Flash, Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash and Hy4-flash were
+GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B, DeepSeek-V4.1-Flash and Hy4-flash were
 trained to read a reasoning-effort hint in the prompt. SenseNova-Loop-9B's
 template has no effort levels, only thinking on or off
 ([its page](SenseNova-Loop-9B.md)). The server writes that hint into the prompt and does nothing else. It
@@ -11,17 +11,17 @@ Set the effort with `reasoning_effort` (OpenAI `/v1/chat/completions`) or
 `output_config.effort` (Anthropic `/v1/messages`, which is what Claude Code's
 effort setting sends).
 
-| Requested | GLM-5.3-Flash | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash | Hy4-flash |
-|---|---|---|---|---|
-| nothing | Max | xhigh | 75 (high) | high |
-| `low` | Low | low | 50 | high |
-| `medium` | High | medium (no hint) | 75 | high |
-| `high` | High | xhigh | 75 | high |
-| `xhigh` | Max | xhigh | 75 | max |
-| `max` | Max | xhigh | 100 | max |
-| float in [0, 0.99] | Max | rejected (HTTP 400) | value × 100 | rejected (HTTP 400) |
-| `minimal` | Low | low | 75 | high |
-| `none` | Max | thinking off | thinking off | thinking off |
+| Requested | GLM-5.3-Flash | Qwen3.8-Flash-Next | DeepSeek-V4.1-Flash | Hy4-flash | Qwen4-35B-A3B |
+|---|---|---|---|---|---|
+| nothing | Max | xhigh | 75 (high) | high | high |
+| `low` | Low | low | 50 | high | low |
+| `medium` | High | medium (no hint) | 75 | high | high |
+| `high` | High | xhigh | 75 | high | high |
+| `xhigh` | Max | xhigh | 75 | max | xhigh |
+| `max` | Max | xhigh | 100 | max | xhigh |
+| float in [0, 0.99] | Max | rejected (HTTP 400) | value × 100 | rejected (HTTP 400) | 0: off, below 1/3: low, below 2/3: high, else xhigh |
+| `minimal` | Low | low | 75 | high | low |
+| `none` | Max | thinking off | thinking off | thinking off | thinking off |
 
 What reaches the model:
 
@@ -30,6 +30,10 @@ What reaches the model:
   `thinking: {"type": "disabled"}` is rejected.
 - **Qwen3.8-Flash-Next:** a sentence in the system prompt. `low` asks for brief
   thinking, `xhigh` for careful thinking, `medium` adds no sentence. Turn thinking
+  off with `reasoning_effort: "none"`, `"chat_template_kwargs": {"enable_thinking": false}`
+  or Anthropic `thinking: {"type": "disabled"}`.
+- **Qwen4-35B-A3B:** the template's own effort levels `low`, `high` and `xhigh`
+  (`medium` maps to `high`). Thinking is on at `high` when nothing is set. Turn it
   off with `reasoning_effort: "none"`, `"chat_template_kwargs": {"enable_thinking": false}`
   or Anthropic `thinking: {"type": "disabled"}`.
 - **DeepSeek-V4.1-Flash:** `Reasoning Effort: N (range 1-100, ...)` at the start

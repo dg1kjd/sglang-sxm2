@@ -49,7 +49,6 @@ cuda-tile==1.5.0
 cuda-toolkit==13.3.1
 datasets==5.0.1
 decorator==5.3.1
-decord==0.6.0
 diffusers==0.37.0
 dill==0.4.1
 diskcache==5.6.3

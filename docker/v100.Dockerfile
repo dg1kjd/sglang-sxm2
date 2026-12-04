@@ -94,7 +94,8 @@ RUN --mount=type=cache,target=/root/.cache/torch_extensions,sharing=locked \
     && python /opt/sglang/scripts/build_sm70_turbomind.py
 
 # Only this source tree invalidates the sglang-kernel layer. The context ignores
-# all local .so/build outputs, preventing the stale-binary bug from the host.
+# all local .so/build outputs (v100.Dockerfile.dockerignore), so no host binary
+# replaces one built here.
 COPY python/sglang/kernels/aot /opt/sglang/python/sglang/kernels/aot
 RUN python -m pip uninstall -y sglang-kernel || true
 RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked \
@@ -194,6 +195,11 @@ validate_sm70(turbomind, ["fp8_gemm", "f16_moe_gemm", "fp8_e5m2_cache_write"])
 print("SM70 build artifacts validated")
 PY
 
+# Licence texts and indexes for /opt/sglang/LICENSES (its README.md explains
+# them); after every compile so a change here never invalidates one.
+COPY docker/v100-licenses /tmp/v100-licenses
+RUN python /tmp/v100-licenses/collect.py /opt/licenses
+
 FROM base AS runtime
 
 # Built at the first start, not here: the HiCache hash extension (Qwen's disk
@@ -214,6 +220,11 @@ ENV HF_HOME=/root/.cache/huggingface \
 COPY --from=builder /opt/venv /opt/venv
 COPY --from=builder /opt/deps/flashinfer-sm70 /opt/deps/flashinfer-sm70
 COPY --from=builder /opt/sglang/python /opt/sglang/python
+COPY --from=builder /opt/licenses /opt/sglang/LICENSES
+COPY LICENSE NOTICE CREDITS.md /opt/sglang/
+RUN { printf 'package\tversion\tsource\tsource_version\n'; \
+      dpkg-query -W -f='${binary:Package}\t${Version}\t${source:Package}\t${source:Version}\n' | sort; } \
+      > /opt/sglang/LICENSES/debian-packages.tsv
 COPY scripts/smoke_v100.sh \
      scripts/serve_*_v100.sh \
      scripts/dsv41_flash_cold_set_ep8.json \

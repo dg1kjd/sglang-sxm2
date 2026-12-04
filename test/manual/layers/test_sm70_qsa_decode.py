@@ -10,14 +10,15 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("batch", [1, 2, 4])
 @pytest.mark.parametrize("topk", [2048, 2051])
 @pytest.mark.parametrize("kv_dtype", [torch.float8_e5m2, torch.float16])
-def test_selected_cache_attention_and_changing_graph_inputs(batch, topk, kv_dtype):
+@pytest.mark.parametrize("heads", [6, 4])  # Qwen3.8 / Qwen4-35B-A3B at TP4
+def test_selected_cache_attention_and_changing_graph_inputs(batch, topk, kv_dtype, heads):
     from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
         sm70_cuda_qsa_decode,
     )
 
     torch.manual_seed(31 + batch)
     pool = 70032
-    q = torch.randn(batch, 6, 256, device="cuda", dtype=torch.float16)
+    q = torch.randn(batch, heads, 256, device="cuda", dtype=torch.float16)
     k = torch.randn(pool, 1, 256, device="cuda").to(kv_dtype)
     v = torch.randn(pool, 1, 256, device="cuda").to(kv_dtype)
     table = torch.stack(
@@ -67,14 +68,15 @@ def test_selected_cache_attention_and_changing_graph_inputs(batch, topk, kv_dtyp
     "prefix,rows,topk", [(0, 33, 31), (25000, 8, 2048), (262000, 9, 2051)]
 )
 @pytest.mark.parametrize("kv_dtype", [torch.float8_e5m2, torch.float16])
-def test_chunk_prefill_causality_and_cache_mapping(prefix, rows, topk, kv_dtype):
+@pytest.mark.parametrize("heads", [6, 4])  # Qwen3.8 / Qwen4-35B-A3B at TP4
+def test_chunk_prefill_causality_and_cache_mapping(prefix, rows, topk, kv_dtype, heads):
     from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
         sm70_cuda_qsa_prefill,
     )
 
     torch.manual_seed(41)
     length = prefix + rows
-    q = torch.randn(rows, 6, 256, device="cuda", dtype=torch.float16)
+    q = torch.randn(rows, heads, 256, device="cuda", dtype=torch.float16)
     k = torch.randn(length, 1, 256, device="cuda").to(kv_dtype)
     v = torch.randn_like(k.float()).to(kv_dtype)
     table = torch.randperm(length, device="cuda", dtype=torch.int32)[None]
@@ -98,7 +100,8 @@ def test_chunk_prefill_causality_and_cache_mapping(prefix, rows, topk, kv_dtype)
     assert (out.float() - ref).norm() / ref.norm() < 0.001
 
 
-def test_e5m2_values_in_fp16_have_identical_attention():
+@pytest.mark.parametrize("heads", [6, 4])  # Qwen3.8 / Qwen4-35B-A3B at TP4
+def test_e5m2_values_in_fp16_have_identical_attention(heads):
     from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
         sm70_cuda_qsa_decode,
         sm70_cuda_qsa_prefill,
@@ -106,7 +109,7 @@ def test_e5m2_values_in_fp16_have_identical_attention():
 
     torch.manual_seed(72)
     rows, length, topk = 4, 4096, 2048
-    q = torch.randn(rows, 6, 256, device="cuda", dtype=torch.float16)
+    q = torch.randn(rows, heads, 256, device="cuda", dtype=torch.float16)
     k = torch.randn(length, 1, 256, device="cuda").to(torch.float8_e5m2)
     v = torch.randn_like(k.float()).to(torch.float8_e5m2)
     table = torch.randperm(length, device="cuda", dtype=torch.int32)[None]
@@ -175,7 +178,8 @@ def test_indexer_grouped_pages_match_independent_rows(page_size):
 
 
 @pytest.mark.parametrize("kv_dtype", [torch.float8_e5m2, torch.float16])
-def test_decode_resolves_compressed_indices_in_selection_order(kv_dtype):
+@pytest.mark.parametrize("heads", [6, 4])  # Qwen3.8 / Qwen4-35B-A3B at TP4
+def test_decode_resolves_compressed_indices_in_selection_order(kv_dtype, heads):
     from sglang.srt.layers.attention.qsa.kernel import expand_qsa_block_indices
     from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
         sm70_cuda_qsa_decode,
@@ -190,7 +194,7 @@ def test_decode_resolves_compressed_indices_in_selection_order(kv_dtype):
         device=device,
     )
     rows = lengths.numel()
-    q = torch.randn(rows, 6, 256, device=device, dtype=torch.float16)
+    q = torch.randn(rows, heads, 256, device=device, dtype=torch.float16)
     k = torch.randn(pool, 1, 256, device=device).to(kv_dtype)
     v = torch.randn_like(k.float()).to(kv_dtype)
     table = torch.stack(

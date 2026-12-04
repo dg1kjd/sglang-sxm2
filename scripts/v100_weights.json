@@ -38,5 +38,10 @@
     "revision": "3e1ba6e8ac98090f9f7c03a55f26269eb3850fb6",
     "dir": "SenseNova-Loop-9B",
     "exclude": [".gitattributes", "README*.md", "assets/*", "mtp.safetensors"]
+  },
+  "qwen4": {
+    "repo": "Qwen/Qwen4-35B-A3B",
+    "revision": "849378c8db0d4537b7c6731738147378729d8920",
+    "dir": "Qwen4-35B-A3B"
   }
 }
