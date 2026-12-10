@@ -386,14 +386,16 @@ def _assert_same_bits(actual: torch.Tensor, expected: torch.Tensor, what: str):
     assert differing == 0, f"{what}: {differing} of {actual.numel()} values differ"
 
 
-def _sm70_inputs(rows: int, kind: str, seed: int):
+def _sm70_inputs(
+    rows: int, kind: str, seed: int, hidden: int = HIDDEN_SIZE, lowrank: int = LOWRANK
+):
     """(x, activated, w_down, w_up, inject) in fp16 on the GPU."""
     g = torch.Generator().manual_seed(seed)
-    wide = HC_COUNT * HIDDEN_SIZE
+    wide = HC_COUNT * hidden
     x = torch.randn(rows, wide, generator=g)
-    activated = torch.randn(rows, LOWRANK, generator=g)
-    w_down = torch.randn(LOWRANK, wide, generator=g) * 0.02
-    w_up = torch.randn(wide, LOWRANK, generator=g) * 0.02
+    activated = torch.randn(rows, lowrank, generator=g)
+    w_down = torch.randn(lowrank, wide, generator=g) * 0.02
+    w_up = torch.randn(wide, lowrank, generator=g) * 0.02
     inject = torch.randn(HC_COUNT, wide, generator=g) * 0.02
     if kind == "wide_range":
         # Sums that cancel and span many binades, so every reordering of the
@@ -553,6 +555,233 @@ def test_sm70_hc_repeatable_over_calls_and_graph_replays(rows):
         for got, want in zip(replayed, eager):
             _assert_same_bits(got, want, f"replay {step}")
         _assert_same_bits(replayed[0], frozen_down, f"replay {step} vs first kernels")
+
+
+# ---- SM70 tensor-core projections: Qwen4-35B-A3B at 8, 12 and 16 rows ----
+
+Q4_HIDDEN, Q4_LOWRANK = 2048, 256
+MMA_ROWS = [8, 12, 16]
+
+
+def _q4_inputs(rows: int, kind: str, seed: int):
+    return _sm70_inputs(rows, kind, seed, hidden=Q4_HIDDEN, lowrank=Q4_LOWRANK)
+
+
+def _q4_reference(x, activated, w_down, w_up):
+    """FP64 down + SiLU and up + gate + branch mean, without FP16 rounding."""
+    down = F.silu(x.double() @ w_down.double().T / HC_COUNT)
+    gate = torch.sigmoid(activated.double() @ w_up.double().T)
+    mixed = (gate * x.double()).unflatten(-1, (HC_COUNT, Q4_HIDDEN)).mean(-2)
+    return down, mixed
+
+
+def _by_fours(fn, *row_args, weights=()):
+    """fn over consecutive blocks of 4 rows: the CUDA-core kernel's results."""
+    rows = row_args[0].shape[0]
+    return torch.cat(
+        [
+            fn(*(t[s : s + 4].contiguous() for t in row_args), *weights)
+            for s in range(0, rows, 4)
+        ]
+    )
+
+
+@sm70_only
+@pytest.mark.parametrize("kind", ["normal", "wide_range"])
+@pytest.mark.parametrize("rows", MMA_ROWS)
+def test_sm70_hc_mma_as_accurate_as_four_row_kernel(rows, kind):
+    """The tensor-core sums must stay as close to FP64 as the CUDA-core ones."""
+    native = _native()
+    for seed in range(3):
+        x, activated, w_down, w_up, _ = _q4_inputs(rows, kind, seed)
+        down_ref, _ = _q4_reference(x, activated, w_down, w_up)
+        down = native.hc_down(x, w_down)
+        down4 = _by_fours(native.hc_down, x, weights=(w_down,))
+        up = native.hc_up(activated, x, w_up)
+        up4 = _by_fours(native.hc_up, activated, x, weights=(w_up,))
+        _, up_ref = _q4_reference(x, activated, w_down, w_up)
+        for name, new, old, ref in (
+            ("down", down, down4, down_ref),
+            ("up", up, up4, up_ref),
+        ):
+            new_err = (new.double() - ref).abs()
+            old_err = (old.double() - ref).abs()
+            assert new_err.max() <= old_err.max() * 1.25, f"{name} max error"
+            assert new_err.mean() <= old_err.mean() * 1.05, f"{name} mean error"
+
+
+@sm70_only
+@pytest.mark.parametrize("rows", MMA_ROWS)
+def test_sm70_hc_mma_special_values_as_four_row_kernel(rows):
+    """Subnormals, signed zeros and FP16 overflow end where the CUDA-core path puts them."""
+    native = _native()
+    x, activated, w_down, w_up, inject = _q4_inputs(rows, "special", 0)
+    down = native.hc_down(x, w_down)
+    down4 = _by_fours(native.hc_down, x, weights=(w_down,))
+    assert down4.isinf().any()
+    assert torch.equal(down.isinf(), down4.isinf())
+    assert torch.equal(down.isnan(), down4.isnan())
+    up = native.hc_up(activated, x, w_up)
+    up4 = _by_fours(native.hc_up, activated, x, weights=(w_up,))
+    assert torch.equal(up.isinf(), up4.isinf())
+    assert torch.equal(up.isnan(), up4.isnan())
+    gated, _ = native.hc_down_with_gate(x, w_down, inject)
+    _assert_same_bits(gated, down, "gated down vs plain down")
+
+
+@sm70_only
+def test_sm70_hc_mma_row_result_independent_of_batch():
+    """A token row gets the same bits whatever the other rows hold, wherever it
+    sits and at 8, 12 or 16 rows; the gate partials also match the 4-row kernel."""
+    native = _native()
+    x, activated, w_down, w_up, inject = _q4_inputs(16, "wide_range", 5)
+    down16 = native.hc_down(x, w_down)
+    up16 = native.hc_up(activated, x, w_up)
+    gated16, partials16 = native.hc_down_with_gate(x, w_down, inject)
+    _assert_same_bits(gated16, down16, "gated down vs plain down")
+    partials4 = _by_fours(
+        lambda *a: native.hc_down_with_gate(*a)[1], x, weights=(w_down, inject)
+    )
+    _assert_same_bits(partials16, partials4, "partials vs 4-row kernel")
+    g = torch.Generator(device="cuda").manual_seed(0)
+    for rows in MMA_ROWS:
+        for trial in range(3):
+            # Rows of the 16-row batch, shuffled, with random filler rows in between.
+            picked = torch.randperm(16, generator=g, device="cuda")[: rows // 2]
+            slots = torch.randperm(rows, generator=g, device="cuda")[: rows // 2]
+            filler_x, filler_a = _q4_inputs(rows, "wide_range", 100 + trial)[:2]
+            xs, acts = filler_x.clone(), filler_a.clone()
+            xs[slots], acts[slots] = x[picked], activated[picked]
+            down = native.hc_down(xs, w_down)
+            up = native.hc_up(acts, xs, w_up)
+            gated, partials = native.hc_down_with_gate(xs, w_down, inject)
+            _assert_same_bits(down[slots], down16[picked], f"down at {rows} rows")
+            _assert_same_bits(up[slots], up16[picked], f"up at {rows} rows")
+            _assert_same_bits(
+                gated[slots], down16[picked], f"gated down at {rows} rows"
+            )
+            _assert_same_bits(
+                partials[slots], partials16[picked], f"partials at {rows} rows"
+            )
+
+
+@sm70_only
+@pytest.mark.parametrize("rows", MMA_ROWS)
+def test_sm70_hc_mma_repeatable_over_calls_and_graph_replays(rows):
+    """The cross-CTA sum is found by per-group tickets that must wrap back to
+    zero after every launch; otherwise the next launch keeps stale sums."""
+    native = _native()
+    x, _, w_down, w_up, inject = _q4_inputs(rows, "wide_range", 11)
+    gate_tickets = native.new_mma_tickets(x.device)
+    down_tickets = native.new_mma_tickets(x.device)
+
+    def run():
+        # The model passes the up weight for an L2 prefetch; it must not change bits.
+        down, partials = native.hc_down_with_gate(
+            x, w_down, inject, prefetch=w_up, tickets=gate_tickets
+        )
+        plain = native.hc_down(x, w_down, tickets=down_tickets)
+        return down, native.hc_up(down, x, w_up), partials, plain
+
+    first = [t.clone() for t in run()]
+    _assert_same_bits(first[0], first[3], "down with and without prefetch")
+    for _ in range(20):
+        x2 = x * 0.25
+        native.hc_down(x2, w_down, tickets=down_tickets)
+        for got, want in zip(run(), first):
+            _assert_same_bits(got, want, "repeat call")
+    assert not gate_tickets.any() and not down_tickets.any()
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    for scale in (0.5, -3.0, 1.0):
+        original = x.clone()
+        x.mul_(scale)
+        graph.replay()
+        replayed = [t.clone() for t in captured]
+        eager = run()
+        x.copy_(original)
+        for got, want in zip(replayed, eager):
+            _assert_same_bits(got, want, f"replay at scale {scale}")
+    assert not gate_tickets.any() and not down_tickets.any()
+    with pytest.raises(RuntimeError):
+        with torch.cuda.graph(torch.cuda.CUDAGraph()):
+            native.hc_down(x, w_down)  # no tickets of its own inside a capture
+
+
+@sm70_only
+def test_sm70_hc_mma_sites_with_own_tickets_replay_concurrently():
+    """Two call sites, each with its own tickets, captured in two graphs and
+    replayed at the same time on two streams, give their eager bits. (One set of
+    tickets shared by both got about half the outputs wrong.)"""
+    native = _native()
+    sites = []
+    for rows, seed in ((8, 21), (16, 22)):
+        x, _, w_down, _, _ = _q4_inputs(rows, "normal", seed)
+        tickets = native.new_mma_tickets(x.device)
+        expected = native.hc_down(x, w_down, tickets=tickets).clone()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outs = [native.hc_down(x, w_down, tickets=tickets) for _ in range(32)]
+        # The inputs stay referenced: the graph reads them at every replay.
+        sites.append((graph, outs, expected, tickets, x, w_down))
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    for _ in range(10):
+        torch.cuda.synchronize()
+        for (graph, *_), stream in zip(sites, streams):
+            with torch.cuda.stream(stream):
+                graph.replay()
+        torch.cuda.synchronize()
+        for _, outs, expected, tickets, _, _ in sites:
+            for out in outs:
+                _assert_same_bits(out, expected, "concurrent replay")
+            assert not tickets.any()
+
+
+@sm70_only
+@pytest.mark.parametrize("rows", [1, 2, 4])
+def test_sm70_hc_prefetch_keeps_four_row_kernel_bits(rows):
+    """At Qwen4's width the 1, 2 and 4-row down kernels have a second build that
+    also pulls the up weight into L2; its outputs must keep the plain build's bits."""
+    native = _native()
+    for kind in ("normal", "wide_range", "special"):
+        x, _, w_down, w_up, inject = _q4_inputs(rows, kind, 5)
+        assert native._l2(x, w_up) is w_up, "prefetch not taken at Qwen4's width"
+        _assert_same_bits(
+            native.hc_down(x, w_down, prefetch=w_up), native.hc_down(x, w_down), "down"
+        )
+        gated, partials = native.hc_down_with_gate(x, w_down, inject)
+        gated_l2, partials_l2 = native.hc_down_with_gate(
+            x, w_down, inject, prefetch=w_up
+        )
+        _assert_same_bits(gated_l2, gated, "gated down")
+        _assert_same_bits(partials_l2, partials, "gate partials")
+
+
+@sm70_only
+def test_sm70_hc_mma_routing(monkeypatch):
+    """Only Qwen4's width takes the tensor-core rows; Qwen3.8 keeps its
+    recorded fallback bits at 8 or more rows, and SGLANG_SM70_MTP_HC=0 turns it off."""
+    from sglang.kernels.ops.gemm.hc_mix import sm70_hc_down_gemv_silu_supported
+
+    def supported(rows, hidden, lowrank):
+        x = torch.zeros(rows, HC_COUNT * hidden, device="cuda", dtype=torch.float16)
+        w_down = torch.zeros(
+            lowrank, HC_COUNT * hidden, device="cuda", dtype=torch.float16
+        )
+        w_up = torch.zeros(
+            HC_COUNT * hidden, lowrank, device="cuda", dtype=torch.float16
+        )
+        return sm70_hc_down_gemv_silu_supported(x, w_down, w_up)
+
+    for rows in MMA_ROWS:
+        assert supported(rows, Q4_HIDDEN, Q4_LOWRANK)
+        assert not supported(rows, HIDDEN_SIZE, LOWRANK)
+    for rows in (5, 6, 7, 9, 24):
+        assert not supported(rows, Q4_HIDDEN, Q4_LOWRANK)
+    monkeypatch.setenv("SGLANG_SM70_MTP_HC", "0")
+    assert not supported(8, Q4_HIDDEN, Q4_LOWRANK)
 
 
 if __name__ == "__main__":

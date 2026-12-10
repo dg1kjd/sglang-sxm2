@@ -46,6 +46,11 @@ from sglang.kernels.ops.communication.all_reduce import (
     custom_all_reduce,
     get_all_reduce_module,
 )
+from sglang.kernels.ops.communication.custom_sp_collective import (
+    ALL_GATHER_BLOCKS,
+    get_custom_sp_collective_module,
+    reduce_scatter_blocks,
+)
 from sglang.srt.distributed.parallel_state import in_the_same_node_as
 from sglang.srt.environ import envs
 from sglang.srt.model_executor.runner_backend_utils.tc_piecewise_cuda_graph import (
@@ -614,6 +619,71 @@ class CustomAllReduceV2:
         assert index < _MAX_GRAPH_INPUTS, "Graph input table overflow"
         self._pending_graph_inputs.append((input.data_ptr(), nbytes))
         return self._peer_ptr_table[index]
+
+    # ------------------------------------------------------------------
+    # Sequence-parallel reduce-scatter / all-gather (pull plane, eager)
+    # ------------------------------------------------------------------
+
+    def reduce_scatter(self, output: torch.Tensor, input: torch.Tensor) -> bool:
+        """``output`` [rows, ...] = sum over ranks of ``input`` rows [rank * rows, (rank + 1) * rows).
+
+        Ranks summed in order in fp32, one rounding: bit-identical to the
+        matching slice of a pull all-reduce (1shot_pull / 2shot_pull) of the
+        same input. The push all-reduces agree in value but return -0.0 where
+        a 32-bit word of the sum is +0.0 (their Lamport marker).
+
+        A collective: every rank must pass the same shapes and dtype. Nothing
+        checks this; a mismatch hangs every rank. Returns False without
+        touching anything when not eligible, so the caller falls back to NCCL:
+        not fp16/bf16/fp32, not on this communicator's device, not contiguous,
+        shard not a positive multiple of 16 bytes, ``input`` larger than the
+        pull workspace, or CUDA-graph capture (so captured graphs do not get
+        the bit-identical sum).
+        """
+        nbytes = output.numel() * output.element_size()
+        if not self._can_sp_collective(output, input, self.world_size * nbytes):
+            return False
+        module = get_custom_sp_collective_module(input.dtype, self.world_size)
+        module.reduce_scatter(self.obj, output, input, reduce_scatter_blocks(nbytes))
+        return True
+
+    def all_gather(self, output: torch.Tensor, input: torch.Tensor) -> bool:
+        """``output`` [W * rows, ...] = every rank's ``input`` [rows, ...], in rank order.
+
+        Returns False without touching anything when not eligible (as
+        ``reduce_scatter``, with the shard rather than the full tensor bounded
+        by the pull workspace).
+        """
+        nbytes = input.numel() * input.element_size()
+        if not self._can_sp_collective(input, output, nbytes):
+            return False
+        module = get_custom_sp_collective_module(input.dtype, self.world_size)
+        module.all_gather(self.obj, output, input, ALL_GATHER_BLOCKS)
+        return True
+
+    def _can_sp_collective(
+        self, shard: torch.Tensor, full: torch.Tensor, staged_bytes: int
+    ) -> bool:
+        if self.disabled or not self._has_pull or _is_hip:
+            return False
+        nbytes = shard.numel() * shard.element_size()
+        return (
+            0 < nbytes
+            and nbytes % 16 == 0
+            and staged_bytes <= self._max_pull_size
+            and shard.dtype in SUPPORTED_DTYPES
+            and shard.dtype == full.dtype
+            # the C++ side only checks that both share a device, not that it is ours
+            and shard.device == self.device
+            and full.device == self.device
+            and full.numel() == self.world_size * shard.numel()
+            and shard.is_contiguous()
+            and full.is_contiguous()
+            and shard.data_ptr() % 16 == 0
+            and full.data_ptr() % 16 == 0
+            # the plane stages through its workspace, which no graph may capture
+            and not torch.cuda.is_current_stream_capturing()
+        )
 
     # ------------------------------------------------------------------
     # CUDA-graph input registration

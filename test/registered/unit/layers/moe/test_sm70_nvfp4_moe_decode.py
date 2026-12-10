@@ -184,13 +184,15 @@ def test_sm70_nvfp4_moe_matches_dequantized_weights(
     assert torch.equal(legacy.view(torch.int16), output.view(torch.int16))
 
 
-_FUSED_EXPERTS = 32  # ids stay below this; 512 is still the kernel's invalid id
+_FUSED_EXPERTS = 32  # ids stay below this; E (512 or 256) is still an invalid id
+# hidden -> (top_k, intermediate, down splits, gate/up splits, experts of the shape)
+_FUSED_SHAPES = {2560: (10, 160, 5, 40, 512), 2048: (8, 128, 4, 32, 256)}
 
 
-@pytest.fixture(scope="module")
-def fused_weights():
+def _make_fused_weights(hidden, seed):
+    top_k, inter, _, _, _ = _FUSED_SHAPES[hidden]
     gen = torch.Generator(device="cuda")
-    gen.manual_seed(1234)
+    gen.manual_seed(seed)
     e = _FUSED_EXPERTS
 
     def words(*shape):
@@ -208,35 +210,54 @@ def fused_weights():
         return (torch.rand(e, device="cuda", generator=gen) * 2 + 0.25) * 128
 
     return (
-        words(e, 160, 640),
-        words(e, 10, 5120),
-        scale_bytes(e, 160, 320),
-        scale_bytes(e, 10, 2560),
+        words(e, hidden // 16, 4 * inter),
+        words(e, inter // 16, 2 * hidden),
+        scale_bytes(e, hidden // 16, 2 * inter),
+        scale_bytes(e, inter // 16, hidden),
         global_scales(),
         global_scales(),
     )
 
 
-def _fused_ids(rows, mode, gen):
+@pytest.fixture(scope="module")
+def fused_weights():
+    return _make_fused_weights(2560, 1234)
+
+
+@pytest.fixture(scope="module")
+def fused_weights_by_hidden(fused_weights):
+    return {2560: fused_weights, 2048: _make_fused_weights(2048, 4321)}
+
+
+def _fused_ids(rows, mode, gen, hidden=2560):
+    top_k, _, _, _, num_experts = _FUSED_SHAPES[hidden]
     if mode == "distinct":
         ids = torch.stack(
             [
-                torch.randperm(_FUSED_EXPERTS, device="cuda", generator=gen)[:10]
+                torch.randperm(_FUSED_EXPERTS, device="cuda", generator=gen)[:top_k]
                 for _ in range(rows)
             ]
         )
-    else:  # every row routes to the same ten experts, in a different order
-        pool = torch.randperm(_FUSED_EXPERTS, device="cuda", generator=gen)[:10]
+    elif mode == "one_expert":  # every route on one expert, duplicates in a row
+        ids = torch.full(
+            (rows, top_k),
+            int(torch.randint(_FUSED_EXPERTS, (1,), generator=gen, device="cuda")),
+            device="cuda",
+        )
+    elif mode == "masked":  # every route invalid: the whole batch adds nothing
+        ids = torch.full((rows, top_k), -1, device="cuda")
+    else:  # every row routes to the same top_k experts, in a different order
+        pool = torch.randperm(_FUSED_EXPERTS, device="cuda", generator=gen)[:top_k]
         ids = torch.stack(
             [
-                pool[torch.randperm(10, device="cuda", generator=gen)]
+                pool[torch.randperm(top_k, device="cuda", generator=gen)]
                 for _ in range(rows)
             ]
         )
     ids = ids.int()
     if mode == "invalid":
         ids[0, 3] = -1
-        ids[-1, 7] = 512
+        ids[-1, 7] = num_experts
     return ids.flatten().contiguous()
 
 
@@ -245,65 +266,131 @@ def _legacy_decode(weights, x, ids, wts):
         _load_sm70_nvfp4_moe_decode_ops,
     )
 
-    routes = x.shape[0] * 10
+    hidden = x.shape[1]
+    top_k, inter, down_splits, splits, _ = _FUSED_SHAPES[hidden]
+    routes = x.shape[0] * top_k
     out = torch.empty_like(x)
     _load_sm70_nvfp4_moe_decode_ops().decode_legacy(
         x,
         *weights,
         ids,
         wts,
-        torch.empty((40, routes, 320), dtype=torch.float32, device="cuda"),
-        torch.empty((routes, 160), dtype=torch.float16, device="cuda"),
-        torch.empty((routes, 5, 2560), dtype=torch.float32, device="cuda"),
+        torch.empty((splits, routes, 2 * inter), dtype=torch.float32, device="cuda"),
+        torch.empty((routes, inter), dtype=torch.float16, device="cuda"),
+        torch.empty((routes, down_splits, hidden), dtype=torch.float32, device="cuda"),
         out,
     )
     return out
 
 
-def _random_inputs(rows, mode, gen):
-    x = torch.randn((rows, 2560), dtype=torch.float16, device="cuda", generator=gen)
-    wts = torch.softmax(torch.randn((rows, 10), device="cuda", generator=gen), -1)
-    return x, _fused_ids(rows, mode, gen), wts.flatten().contiguous()
+def _random_inputs(rows, mode, gen, hidden=2560):
+    top_k = _FUSED_SHAPES[hidden][0]
+    x = torch.randn((rows, hidden), dtype=torch.float16, device="cuda", generator=gen)
+    wts = torch.softmax(torch.randn((rows, top_k), device="cuda", generator=gen), -1)
+    return x, _fused_ids(rows, mode, gen, hidden), wts.flatten().contiguous()
 
 
-@pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 8, 12, 16])
-@pytest.mark.parametrize("mode", ["distinct", "shared", "invalid"])
-def test_sm70_nvfp4_moe_two_kernel_path_matches_legacy_bits(fused_weights, rows, mode):
-    """The two-kernel decode folds partials in the four-kernel order, so it must be
-    bit-identical to it, invalid routes included; each row count has its own launch shape."""
+@pytest.mark.parametrize("hidden", [2560, 2048], ids=["qwen38", "qwen4"])
+@pytest.mark.parametrize("rows", list(range(1, 17)))
+@pytest.mark.parametrize("mode", ["distinct", "shared", "invalid", "one_expert", "masked"])
+def test_sm70_nvfp4_moe_paths_match_legacy_bits(
+    fused_weights_by_hidden, hidden, rows, mode
+):
+    """Every decode path keeps the four-kernel path's per-route arithmetic and fold
+    order, so it must be bit-identical to it, invalid routes included; each row count
+    has its own launch shape, and "shared" at 16 rows splits each expert's routes
+    over several expert-major work items."""
     from sglang.kernels.ops.moe.sm70_nvfp4_moe_decode import sm70_nvfp4_moe_decode
 
+    weights = fused_weights_by_hidden[hidden]
     gen = torch.Generator(device="cuda")
-    gen.manual_seed(rows * 31 + len(mode))
-    x, ids, wts = _random_inputs(rows, mode, gen)
-    expected = _legacy_decode(fused_weights, x, ids, wts)
-    actual = sm70_nvfp4_moe_decode(x, *fused_weights, ids, wts)
-    assert (expected != 0).float().mean() > 0.5
+    gen.manual_seed(rows * 31 + len(mode) + hidden)
+    x, ids, wts = _random_inputs(rows, mode, gen, hidden)
+    expected = _legacy_decode(weights, x, ids, wts)
+    actual = sm70_nvfp4_moe_decode(x, *weights, ids, wts)
+    if mode == "masked":
+        assert not expected.any()
+    else:
+        assert (expected != 0).float().mean() > 0.5
     assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
 
 
+@pytest.mark.parametrize("hidden", [2560, 2048], ids=["qwen38", "qwen4"])
+@pytest.mark.parametrize("rows", [5, 8, 16])
+def test_sm70_nvfp4_moe_nan_and_inf_rows_match_legacy_bits(
+    fused_weights_by_hidden, hidden, rows
+):
+    """NaN and Inf in some hidden rows and routing weights reach the same output
+    bits as the four-kernel path, and the other rows stay finite."""
+    from sglang.kernels.ops.moe.sm70_nvfp4_moe_decode import sm70_nvfp4_moe_decode
+
+    weights = fused_weights_by_hidden[hidden]
+    gen = torch.Generator(device="cuda")
+    gen.manual_seed(500 + rows + hidden)
+    x, ids, wts = _random_inputs(rows, "shared", gen, hidden)
+    x[1, 7] = float("nan")
+    x[3, 11] = float("inf")
+    wts[2 * _FUSED_SHAPES[hidden][0]] = float("nan")
+    expected = _legacy_decode(weights, x, ids, wts)
+    actual = sm70_nvfp4_moe_decode(x, *weights, ids, wts)
+    assert torch.equal(actual.view(torch.int16), expected.view(torch.int16))
+    assert torch.isfinite(actual[0]).all() and torch.isfinite(actual[4:]).all()
+
+
+@pytest.mark.parametrize("hidden", [2560, 2048], ids=["qwen38", "qwen4"])
+@pytest.mark.parametrize("rows", [5, 8, 16])
+def test_sm70_nvfp4_moe_row_bits_ignore_other_rows(fused_weights_by_hidden, hidden, rows):
+    """Rows > 4 group routes by expert across tokens; a token's output bits must
+    still depend only on its own row, ids and weights, not on its position or on
+    what the other rows route to."""
+    from sglang.kernels.ops.moe.sm70_nvfp4_moe_decode import sm70_nvfp4_moe_decode
+
+    weights = fused_weights_by_hidden[hidden]
+    top_k = _FUSED_SHAPES[hidden][0]
+    gen = torch.Generator(device="cuda")
+    gen.manual_seed(70 + rows + hidden)
+    x, ids, wts = _random_inputs(rows, "shared", gen, hidden)
+    base = sm70_nvfp4_moe_decode(x, *weights, ids, wts)
+    perm = torch.randperm(rows, device="cuda", generator=gen)
+    ids2d, wts2d = ids.view(rows, top_k), wts.view(rows, top_k)
+    shuffled = sm70_nvfp4_moe_decode(
+        x[perm].contiguous(),
+        *weights,
+        ids2d[perm].flatten().contiguous(),
+        wts2d[perm].flatten().contiguous(),
+    )
+    assert torch.equal(shuffled.view(torch.int16), base[perm].view(torch.int16))
+    # Re-route every row but the first: its experts gain or lose sharers.
+    _, other_ids, _ = _random_inputs(rows, "distinct", gen, hidden)
+    other_ids.view(rows, top_k)[0] = ids2d[0]
+    rerouted = sm70_nvfp4_moe_decode(x, *weights, other_ids, wts)
+    assert torch.equal(rerouted[0].view(torch.int16), base[0].view(torch.int16))
+
+
+@pytest.mark.parametrize("hidden", [2560, 2048], ids=["qwen38", "qwen4"])
 @pytest.mark.parametrize("rows", [1, 4, 5, 16])
-def test_sm70_nvfp4_moe_two_kernel_graph_replay_with_changing_routes(
-    fused_weights, rows
+def test_sm70_nvfp4_moe_graph_replay_with_changing_routes(
+    fused_weights_by_hidden, hidden, rows
 ):
     """A captured decode must follow new routes, inputs and weights on every replay."""
     from sglang.kernels.ops.moe.sm70_nvfp4_moe_decode import sm70_nvfp4_moe_decode
 
+    weights = fused_weights_by_hidden[hidden]
     gen = torch.Generator(device="cuda")
-    gen.manual_seed(900 + rows)
-    x, ids, wts = _random_inputs(rows, "distinct", gen)
-    sm70_nvfp4_moe_decode(x, *fused_weights, ids, wts)
+    gen.manual_seed(900 + rows + hidden)
+    x, ids, wts = _random_inputs(rows, "distinct", gen, hidden)
+    sm70_nvfp4_moe_decode(x, *weights, ids, wts)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        out = sm70_nvfp4_moe_decode(x, *fused_weights, ids, wts)
+        out = sm70_nvfp4_moe_decode(x, *weights, ids, wts)
     for mode in ["shared", "distinct", "invalid"]:
-        new_x, new_ids, new_wts = _random_inputs(rows, mode, gen)
+        new_x, new_ids, new_wts = _random_inputs(rows, mode, gen, hidden)
         x.copy_(new_x)
         ids.copy_(new_ids)
         wts.copy_(new_wts)
         for _ in range(2):
             graph.replay()
-            expected = _legacy_decode(fused_weights, x, ids, wts)
+            expected = _legacy_decode(weights, x, ids, wts)
             assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
 
 

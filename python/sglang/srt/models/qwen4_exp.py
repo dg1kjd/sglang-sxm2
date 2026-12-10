@@ -189,8 +189,19 @@ def _breakable_qsa_indexer(layer, hidden_states, positions, output):
         # Separate buffers cost up to buckets * max_tokens * block_topk * 4B * QSA
         # layers. For 8 buckets / 16K tokens / topk512 / 12 layers: 3 GiB -> 384 MiB
         # shared. Graphs captured on a smaller bridge keep writing and reading it.
-        output = topk.new_empty((hidden_states.shape[0], topk.shape[1]))
+        # Sized for a sparse selection even when this pass is dense: a later
+        # replay of the same graph may select sparsely.
+        width = topk.shape[1]
+        selection_width = getattr(layer.indexer, "prefill_selection_width", None)
+        if selection_width is not None:
+            width = max(width, selection_width())
+        output = topk.new_empty((hidden_states.shape[0], width))
         layer._qsa_prefill_topk_bridges.insert(0, output)
+    if topk.shape[1] == 0:
+        # SM70 dense first chunk: the zero-width selection only carries the row
+        # count, and the attention backend decides dense from the live batch
+        # without reading the bridge.
+        return
     output.fill_(0)
     output[: topk.shape[0]].copy_(topk)
 
@@ -1001,6 +1012,9 @@ def _gather_ple_embedding_from_pinned_kernel(
     local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
     offsets = tl.arange(0, BLOCK_D)
     mask = offsets < embedding_dim
+    # Rows outside this rank's shard are not read: at TP4 three in four ids
+    # land there, and their loads all hit row 0 of the host table at once,
+    # which serialises on the host (a 128-row gather took ~175 us, not ~11).
     out_dtype = tl.float16 if emit_fp16 else tl.bfloat16
     if is_fp8:
         # SM70 has no native fp8 support; route the fp8 bytes through Triton's
@@ -1009,7 +1023,7 @@ def _gather_ple_embedding_from_pinned_kernel(
         weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.float8e4b15))
         values = tl.load(
             weight_ptr + local_idx * embedding_dim + offsets,
-            mask=mask,
+            mask=mask & in_range,
             other=0.0,
         ).to(out_dtype)
         values = values * 256.0
@@ -1017,7 +1031,7 @@ def _gather_ple_embedding_from_pinned_kernel(
         weight_ptr = weight_ptr.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
         values = tl.load(
             weight_ptr + local_idx * embedding_dim + offsets,
-            mask=mask,
+            mask=mask & in_range,
             other=0.0,
         ).to(out_dtype)
     tl.store(
@@ -1051,7 +1065,10 @@ def _gather_ple_nvfp4_from_pinned_kernel(
     mask = offsets < embedding_dim
     table_ptr = table_ptr.to(tl.int64).to(tl.pointer_type(tl.uint8))
     row_ptr = table_ptr + local_idx.to(tl.int64) * row_bytes
-    packed = tl.load(row_ptr + offsets // 2, mask=mask, other=0).to(tl.int32)
+    # Rows outside this rank's shard are not read (see the kernel above).
+    packed = tl.load(row_ptr + offsets // 2, mask=mask & in_range, other=0).to(
+        tl.int32
+    )
     code = tl.where((offsets % 2) == 1, packed >> 4, packed & 0xF)
     # Signs are set as bits: Triton lowers -x to 0 - x, which turns -0.0
     # (code 8, or a zero code under a negative scale) into +0.0.
@@ -1064,7 +1081,7 @@ def _gather_ple_nvfp4_from_pinned_kernel(
     # E4M3FN, exponent bias 7: se == 0 is sm * 2^-9, else (1 + sm / 8) * 2^(se - 7).
     # 0x7F / 0xFF (NaN) do not occur as block scales and decode as +-480.
     sb = tl.load(
-        row_ptr + embedding_dim // 2 + offsets // 16, mask=mask, other=0
+        row_ptr + embedding_dim // 2 + offsets // 16, mask=mask & in_range, other=0
     ).to(tl.int32)
     se = (sb >> 3) & 0xF
     sm = sb & 7
@@ -1683,7 +1700,9 @@ class Qwen4ExpPLELayer(nn.Module):
         forward_batch: ForwardBatch,
         batch: _PLEBatch,
     ) -> torch.Tensor:
-        sp_active = layernorm_sp.runs_sp(_get_ple_forward_mode(forward_batch))
+        sp_active = layernorm_sp.runs_sp(
+            _get_ple_forward_mode(forward_batch), batch.physical_tokens
+        )
         hidden_rows = hidden_states.shape[0] if sp_active else batch.processed_tokens
         hidden_states = hidden_states[:hidden_rows]
         if self._prefetch_state is not None:
@@ -2681,7 +2700,7 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
         input_ids: torch.Tensor,
         forward_batch: ForwardBatch,
     ) -> Optional[torch.Tensor]:
-        if not layernorm_sp.runs_sp(forward_batch.forward_mode):
+        if not layernorm_sp.runs_sp(forward_batch.forward_mode, input_ids.shape[0]):
             return hidden_states
         capture = forward_batch.capture_hidden_mode
         if capture is None or not capture.need_capture():
@@ -2690,6 +2709,26 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
             hidden_states,
             num_tokens=input_ids.shape[0],
         )
+
+    @staticmethod
+    def _captured_aux_hidden_states(
+        aux_hidden_states: AuxHiddenStateList,
+        input_ids: torch.Tensor,
+        forward_batch: ForwardBatch,
+    ) -> AuxHiddenStateList:
+        """A sequence-parallel prefill captures each layer's rows on its own
+        rank; the DFlash draft reads every row, so gather them back."""
+        if not aux_hidden_states or not layernorm_sp.runs_sp(
+            forward_batch.forward_mode, input_ids.shape[0]
+        ):
+            return aux_hidden_states
+        gathered = AuxHiddenStateList()
+        for hidden in aux_hidden_states:
+            gathered.capture(
+                layernorm_sp.sp_exit_gather(hidden, num_tokens=input_ids.shape[0]),
+                owned=True,
+            )
+        return gathered
 
     @torch.no_grad()
     def forward(
@@ -2722,7 +2761,9 @@ class Qwen4ExpVLModel(Qwen4ExpModel):
                 forward_batch,
             )
             if self.layers_to_capture:
-                return hidden_states, self.last_aux_hidden_states
+                return hidden_states, self._captured_aux_hidden_states(
+                    self.last_aux_hidden_states, input_ids, forward_batch
+                )
             return hidden_states
         return model_output
 

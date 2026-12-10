@@ -4,6 +4,10 @@ import pytest
 import torch
 
 from sglang.kernels.ops.speculative.dflash import dflash_grouped_conv
+from sglang.kernels.ops.speculative.dflash_grouped_conv import (
+    conv_finish_add_rmsnorm,
+    conv_finish_fp32_residual_applies,
+)
 from sglang.srt.models.dflash import _grouped_conv
 from sglang.test.ci.ci_register import register_cuda_ci
 
@@ -38,6 +42,47 @@ def test_matches_reference(num_tokens, block_size, taps):
         torch.testing.assert_close(out, ref, rtol=0, atol=0)
     else:
         torch.testing.assert_close(out, ref)
+
+
+@pytest.mark.parametrize("num_tokens", [4, 8, 24])
+@pytest.mark.parametrize("block_size", [4, 8])
+def test_finish_add_rmsnorm_fp32_residual(num_tokens, block_size):
+    # An FP16 draft (Qwen4 DFlash2 on V100): FP16 sublayer output, FP32 residual of
+    # bf16-sized magnitude, deltas sliced from the [side, tap, group] projection.
+    hidden_size, group_size, taps, eps = 2048, 16, 2, 1e-6
+    num_groups = hidden_size // group_size
+    gen = torch.Generator(device="cuda").manual_seed(num_tokens * 10 + block_size)
+
+    def randn(*shape, dtype=torch.float16):
+        return torch.randn(*shape, device="cuda", dtype=dtype, generator=gen)
+
+    hidden = randn(num_tokens, hidden_size)
+    projection = randn(num_tokens, 2, taps, num_groups)
+    deltas = projection[:, 1]
+    base = randn(taps, hidden_size)
+    residual = randn(num_tokens, hidden_size, dtype=torch.float32) * 3e4
+    weight = randn(hidden_size)
+    assert conv_finish_fp32_residual_applies(
+        hidden, residual, block_size=block_size, taps=taps, num_groups=num_groups
+    )
+
+    out, residual_out = conv_finish_add_rmsnorm(
+        hidden, deltas, base, residual, weight, eps, block_size=block_size
+    )
+    conv = _grouped_conv(
+        hidden.float(),
+        deltas.float(),
+        base.float(),
+        block_size,
+        num_groups,
+        group_size,
+        taps,
+    )
+    summed = conv + residual
+    normed = summed * torch.rsqrt(summed.pow(2).mean(dim=-1, keepdim=True) + eps)
+    assert out.dtype == torch.float16 and residual_out.dtype == torch.float32
+    torch.testing.assert_close(residual_out, summed, rtol=1e-6, atol=1e-3)
+    torch.testing.assert_close(out, (normed * weight.float()).half())
 
 
 if __name__ == "__main__":

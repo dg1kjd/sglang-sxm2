@@ -61,7 +61,7 @@ def supported(x: torch.Tensor, weight: torch.Tensor, bias=None) -> bool:
         and weight.dtype == torch.float16
         and weight.device == x.device
         and x.ndim == 2
-        and x.shape[0] in (1, 2, 3, 4)
+        and 1 <= x.shape[0] <= 16
         and weight.ndim == 2
         and x.shape[1] == weight.shape[1]
         and bias is None
@@ -77,7 +77,7 @@ def supported(x: torch.Tensor, weight: torch.Tensor, bias=None) -> bool:
                     or (weight.shape[1] in (2048, 2560) and weight.shape[0] >= 32768)
                 )
             )
-            or tuple(weight.shape) in _ROW_EXACT
+            or (x.shape[0] <= 4 and tuple(weight.shape) in _ROW_EXACT)
             or shape_supported(x, weight)
         )
         and torch.cuda.get_device_capability(x.device) == (7, 0)
@@ -102,7 +102,7 @@ def linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     if x.shape[0] != 1:
         from sglang.kernels.ops.gemm import sm70_small_gemm
 
-        if tuple(weight.shape) in _ROW_EXACT:
+        if x.shape[0] <= 4 and tuple(weight.shape) in _ROW_EXACT:
             threads, lanes, _ = _CONFIGS[tuple(weight.shape)]
             return sm70_small_gemm.linear_with(x, weight, threads, lanes)
         return sm70_small_gemm.linear(x, weight)

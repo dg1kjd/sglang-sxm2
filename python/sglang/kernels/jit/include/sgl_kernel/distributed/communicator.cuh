@@ -134,6 +134,12 @@ struct PushWorkSpace {
 
 /// Kernel-facing slice of a pull plane. The semaphores are indexed by block,
 /// not by byte, so they pass through the slice unchanged.
+///
+/// Rule for every kernel on the plane: write a peer's workspace only after this
+/// kernel's first cross-rank barrier. That barrier is what tells the writer the
+/// peer has finished its previous kernel (which may still be reading its own
+/// workspace); the SP reduce-scatter has no exit barrier and relies on it.
+/// Writes to the local workspace (staging copies) need no barrier first.
 template <uint32_t kWorldSize>
 struct PullWorkSpace {
   std::array<Semaphore*, kWorldSize> semaphores;  // every rank's semaphore array

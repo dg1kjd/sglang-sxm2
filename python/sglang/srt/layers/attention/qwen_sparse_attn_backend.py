@@ -126,6 +126,36 @@ def use_sm70_qsa_dense_prefill(forward_batch, device: torch.device) -> bool:
     )
 
 
+# Longest request (earlier context plus this chunk, in tokens) whose SM70 sparse
+# chunk-prefill runs on the grouped kernel. Its union build grows with the context
+# the selections span, while the per-query kernel stays at ~13 ms per layer for a
+# 4096-row chunk. Indexer selections of a real prompt, grouped vs per-query, 4096
+# rows after: 100K 12.3 vs 13.1 ms, 120K 12.6 vs 13.1, 130K 13.4 vs 13.3, 150K
+# 13.4 vs 13.3, 200K 13.0 vs 12.9, 250K 13.4 vs 12.9, 350K 15.0 vs 13.0, 500K 16.2
+# vs 13.0, 1M 20.3 vs 13.1 (at 30K: 8.4 vs 12.4).
+_SM70_QSA_GROUPED_PREFILL_MAX_SEQ_LEN = 128 * 1024
+
+
+def use_sm70_grouped_qsa_prefill(
+    q_heads: int, kv_dtype: torch.dtype, seq_len: int
+) -> bool:
+    """Whether SM70 sparse chunk-prefill takes the grouped kernel.
+
+    The grouped kernel runs 16 neighbouring rows together on tensor cores (4 heads
+    per KV head, fp16 KV: Qwen4 at TP 4); the per-query kernel serves the other
+    shapes (Qwen3.8: 6 heads, E5M2), long requests (see the constant above),
+    batch-invariant mode (whose top-k does not promise the ascending rows the
+    grouped kernel needs to be fast) and SGLANG_OPT_SM70_QSA_GROUPED_PREFILL=0.
+    """
+    return (
+        q_heads == 4
+        and kv_dtype == torch.float16
+        and seq_len <= _SM70_QSA_GROUPED_PREFILL_MAX_SEQ_LEN
+        and envs.SGLANG_OPT_SM70_QSA_GROUPED_PREFILL.get()
+        and not is_batch_invariant_mode_enabled()
+    )
+
+
 def _flatten_qsa_kv_cache(cache: torch.Tensor, name: str) -> torch.Tensor:
     """Adapt NPU KV cache layouts to rank-3 physical-token pools.
 
@@ -2054,17 +2084,38 @@ class QwenSparseAttnBackend(AttentionBackend):
         if self._can_use_sm70_sparse_prefill(
             q, k_buffer, v_buffer, forward_batch, topk_indices
         ):
+            # Two kernels, see use_sm70_grouped_qsa_prefill.
+            grouped = use_sm70_grouped_qsa_prefill(
+                q.shape[1], k_buffer.dtype, sequence_lens[0]
+            )
+            if not self._sm70_sparse_prefill_logged:
+                logger.info(
+                    "SM70 QSA chunk-prefill: reading selected %s K/V "
+                    "directly from the token pool (%s kernel).",
+                    k_buffer.dtype,
+                    "grouped" if grouped else "per-query",
+                )
+                self._sm70_sparse_prefill_logged = True
+            if grouped:
+                from sglang.kernels.ops.attention.sm70_qsa_grouped_prefill import (
+                    sm70_qsa_grouped_prefill,
+                )
+
+                output = sm70_qsa_grouped_prefill(
+                    q.contiguous(),
+                    k_buffer,
+                    v_buffer,
+                    self.req_to_token_pool.req_to_token.to(torch.int32),
+                    forward_batch.req_pool_indices.to(torch.int32),
+                    topk_indices,
+                    forward_batch.seq_lens.to(torch.int32),
+                    layer.scaling,
+                )
+                return self._pad_extend_output(output, num_output_rows)
             from sglang.srt.layers.attention.tilelang_fa_v100._decode_cuda import (
                 sm70_cuda_qsa_prefill,
             )
 
-            if not self._sm70_sparse_prefill_logged:
-                logger.info(
-                    "SM70 QSA chunk-prefill: reading selected %s K/V "
-                    "directly from the token pool.",
-                    k_buffer.dtype,
-                )
-                self._sm70_sparse_prefill_logged = True
             output = sm70_cuda_qsa_prefill(
                 q.contiguous(),
                 k_buffer,

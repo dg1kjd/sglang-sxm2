@@ -101,14 +101,35 @@ def _as_bytes(t: torch.Tensor) -> torch.Tensor:
     return t
 
 
+def _cache_unused_bytes(device: torch.device) -> int:
+    """Bytes the caching allocator holds but has not handed out (reserved minus
+    allocated). ``torch.cuda.memory_reserved`` / ``memory_allocated`` flatten the
+    whole stats dict in Python, ~170 us per pair on a 2017 server CPU, which added
+    ~60 ms to a short eager Qwen3.8 prefill; the raw stats take ~11 us."""
+    stats = torch._C._cuda_memoryStats(device.index)
+    return (
+        stats["reserved_bytes"]["all"]["current"]
+        - stats["allocated_bytes"]["all"]["current"]
+    )
+
+
 def _dequant_fp16(
     weight: torch.Tensor,
     scales: torch.Tensor,
     out_dtype: torch.dtype,
 ) -> torch.Tensor:
-    if torch.cuda.is_available():
-        free_b, _ = torch.cuda.mem_get_info()
-        if free_b < _PREFILL_UNPACK_HEADROOM_B:
+    if weight.is_cuda:
+        # Release cached blocks only when the driver is below the headroom and
+        # the cache cannot hold the unpacked weight either: emptying it on every
+        # prefill linear (a large KV pool keeps the driver below the headroom)
+        # sends every later allocation back to cudaMalloc and made Qwen4 prefill
+        # CPU-bound. Cheap check first: this runs before every eager prefill
+        # linear (~350 in a short Qwen3.8 turn).
+        device = weight.device
+        free_b, _ = torch.cuda.mem_get_info(device)
+        if free_b < _PREFILL_UNPACK_HEADROOM_B and _cache_unused_bytes(device) < (
+            weight.shape[0] * weight.shape[1] * 2
+        ):
             torch.cuda.empty_cache()
     if (
         out_dtype == torch.float16

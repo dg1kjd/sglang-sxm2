@@ -1844,9 +1844,10 @@ class Envs:
     SGLANG_SM70_MTP_SMALL_GEMM = EnvBool(True)
     SGLANG_SM70_MTP_QKVZBA = EnvBool(True)
     SGLANG_SM70_MTP_GDN = EnvBool(True)
-    # Qwen3.8 TP4 target verify with 5-16 rows on the SM70 NVFP4 MoE decode
-    # kernels, routes on one expert paired; bit-identical to the four-launch
-    # reference. 0 sends those batches to Marlin.
+    # Qwen3.8 and Qwen4 NVFP4 TP4 target verify and draft extend with 5-16 rows on
+    # the SM70 NVFP4 MoE decode kernels (expert-major: up to four routes on one
+    # expert share its weight reads); bit-identical to the four-launch reference.
+    # 0 sends those batches to Marlin. The name predates the expert-major path.
     SGLANG_OPT_SM70_NVFP4_MOE_VERIFY_PAIRS = EnvBool(True)
     # QSA indexer: score four verify rows per Volta MMA tile (close to, not
     # bit-identical with, the per-row FP32 scorer), and route page-16 compressed
@@ -1855,6 +1856,13 @@ class Envs:
     # QSA H6/D256 decode and verify read the 512 selected block IDs directly
     # instead of an expanded token list (same output). 0 expands first.
     SGLANG_OPT_SM70_QSA_BLOCK_DECODE = EnvBool(True)
+    # QSA sparse chunk-prefill for 4 query heads per KV head over fp16 KV (Qwen4 at
+    # TP 4): 16 rows that share position // 16 run together on tensor cores over the
+    # union of their selections (same rows counted, fp32 sums in a fixed order, so
+    # close to but not bit-identical with the per-query kernel). 0 keeps the
+    # per-query kernel, which still serves 6 heads per KV head, E5M2 caches,
+    # requests over 128K tokens and batch-invariant mode.
+    SGLANG_OPT_SM70_QSA_GROUPED_PREFILL = EnvBool(True)
     SGLANG_SM70_QSA_COMBINE = EnvBool(True)
     SGLANG_SM70_QSA_DRAFT_EXTEND_GRAPH = EnvBool(True)
     # Native split-KV decode for group-4 D256 attention over fp16 KV at any batch

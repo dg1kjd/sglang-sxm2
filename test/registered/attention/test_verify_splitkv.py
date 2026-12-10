@@ -6,9 +6,11 @@ causal (target-verify) path. These tests check:
       (the operative case at topk=1), across head dims / GQA ratios / prefix
       lengths / extend lengths / KV scales / attention sinks / fp8 KV buffers /
       splits left without keys / an empty prefix;
+      and a sliding window over the prefix (the DFlash draft's window layers);
   (b) ``can_handle()`` rejects cases the kernel cannot serve bit-equivalently
-      (non-causal, sliding-window, logit-cap, ragged extend, mis-shaped
-      sinks), so the backend falls back to ``extend_attention_fwd``.
+      (non-causal, a window with a custom mask or shorter than the extend,
+      logit-cap, ragged extend, mis-shaped sinks), so the backend falls back
+      to ``extend_attention_fwd``.
 
 The topk>1 case is gated off in the backend (TritonAttnBackend enables this path
 only when ``self.topk == 1``), since the kernel ignores the tree custom_mask;
@@ -110,6 +112,7 @@ class TestVerifySplitKV(CustomTestCase):
         sinks=None,
         kv_buffer_dtype=None,
         poisoned_n_splits=None,
+        sliding_window_size=-1,
     ):
         device = "cuda"
         q, k, v, kb, vb, qo, kvp, kvi, mle = _build_verify_inputs(
@@ -146,6 +149,7 @@ class TestVerifySplitKV(CustomTestCase):
             v_scale,
             sm_scale=sm_scale,
             sinks=sinks,
+            sliding_window_size=sliding_window_size,
         )
 
         o_split = torch.empty_like(o_ref)
@@ -178,6 +182,7 @@ class TestVerifySplitKV(CustomTestCase):
                 k_scale=k_scale,
                 v_scale=v_scale,
                 sinks=sinks,
+                sliding_window_size=sliding_window_size,
             )
             torch.testing.assert_close(o_split, o_ref, atol=ATOL, rtol=RTOL)
             return
@@ -199,6 +204,7 @@ class TestVerifySplitKV(CustomTestCase):
             v_scale,
             sm_scale=sm_scale,
             sinks=sinks,
+            sliding_window_size=sliding_window_size,
         )
         self.assertTrue(ran, "verify_splitkv_fwd must handle the topk=1 causal case")
         torch.testing.assert_close(o_split, o_ref, atol=ATOL, rtol=RTOL)
@@ -278,6 +284,45 @@ class TestVerifySplitKV(CustomTestCase):
         """A sequence with no prefix keys attends to its draft keys only."""
         self._run_parity([0, 700])
 
+    def test_numerics_sliding_window(self):
+        """The DFlash2 draft's window layers: 8 draft rows, 4 local query heads
+        over 1 KV head, head_dim 128, fp16. Prefixes shorter than, equal to and
+        longer than the window, where the window hides keys from some rows."""
+        for window, prefix_lens in (
+            (2048, [100, 2047, 2048, 2049, 5000]),
+            (2048, [2056]),
+            (128, [8, 120, 129, 135, 1000]),
+        ):
+            for bs_slice in (1, None):
+                lens = prefix_lens[:bs_slice] if bs_slice else prefix_lens
+                with self.subTest(window=window, prefix_lens=lens):
+                    self._run_parity(
+                        lens,
+                        l_ext=8,
+                        h_q=4,
+                        h_kv=1,
+                        head_dim=128,
+                        v_head_dim=128,
+                        dtype=torch.float16,
+                        sliding_window_size=window,
+                    )
+
+    def test_numerics_sliding_window_poisoned_scratch(self):
+        """Rows the window hides from a whole split must not read its scratch."""
+        for n_splits in (4, 16):
+            with self.subTest(n_splits=n_splits):
+                self._run_parity(
+                    [40, 135, 700],
+                    l_ext=8,
+                    h_q=4,
+                    h_kv=1,
+                    head_dim=128,
+                    v_head_dim=128,
+                    dtype=torch.float16,
+                    sliding_window_size=33,
+                    poisoned_n_splits=n_splits,
+                )
+
     # --- fallback: can_handle() must reject what the kernel can't serve --------
     # (topk>1 is gated off in the backend, not here -- can_handle never inspects
     #  the tree custom_mask; see verify_splitkv.can_handle docstring.)
@@ -300,25 +345,24 @@ class TestVerifySplitKV(CustomTestCase):
         self.assertFalse(can_handle(*args, sinks=torch.zeros(8, device="cuda")))
         self.assertFalse(can_handle(*args, sinks=torch.zeros(1, 16, device="cuda")))
 
+    def test_sliding_window_gate(self):
+        # A plain window is served; with a custom mask, or a window shorter than
+        # the extend (the draft-draft block would need the mask), it falls back.
+        q, k, v, kb, vb, qo, kvp, kvi, mle = self._inputs()
+        args = (q, k, v, kb, vb, qo, kvp, kvi)
+        mask = torch.ones(1, dtype=torch.int8, device="cuda")
+        self.assertTrue(
+            can_handle(*args, None, True, None, mle, sliding_window_size=128)
+        )
+        self.assertFalse(
+            can_handle(*args, mask, True, None, mle, sliding_window_size=128)
+        )
+        self.assertFalse(
+            can_handle(*args, None, True, None, mle, sliding_window_size=mle - 1)
+        )
+
     def test_fallback_exotic_features(self):
         q, k, v, kb, vb, qo, kvp, kvi, mle = self._inputs()
-        self.assertFalse(
-            can_handle(
-                q,
-                k,
-                v,
-                kb,
-                vb,
-                qo,
-                kvp,
-                kvi,
-                None,
-                True,
-                None,
-                mle,
-                sliding_window_size=128,
-            )
-        )
         self.assertFalse(
             can_handle(
                 q, k, v, kb, vb, qo, kvp, kvi, None, True, None, mle, logit_cap=30.0

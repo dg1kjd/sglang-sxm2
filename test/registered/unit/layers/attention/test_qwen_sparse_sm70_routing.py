@@ -3,7 +3,9 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from sglang.srt.layers.attention import qwen_sparse_attn_backend
 from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+    _SM70_QSA_GROUPED_PREFILL_MAX_SEQ_LEN,
     QwenSparseAttnBackend,
     _sm70_dense_prefill_max_tokens,
     use_sm70_qsa_dense_prefill,
@@ -250,3 +252,104 @@ def test_selection_skip_rejects_decode_and_speculation(mode):
             None,
             skip_prefill_selection=True,
         )
+
+
+_CUTOFF = _SM70_QSA_GROUPED_PREFILL_MAX_SEQ_LEN
+
+
+class _PrefillBackend:
+    """The parts of QwenSparseAttnBackend that its SM70 chunk-prefill route reads."""
+
+    _sm70_sparse_prefill_logged = True
+    _is_speculative_paged_mode = staticmethod(
+        QwenSparseAttnBackend._is_speculative_paged_mode
+    )
+    _can_use_sm70_sparse_prefill = staticmethod(
+        QwenSparseAttnBackend._can_use_sm70_sparse_prefill
+    )
+    _pad_extend_output = staticmethod(QwenSparseAttnBackend._pad_extend_output)
+
+    def __init__(self, k, v, req_to_token):
+        self.token_to_kv_pool = SimpleNamespace(
+            get_key_buffer=lambda layer_id: k, get_value_buffer=lambda layer_id: v
+        )
+        self.req_to_token_pool = SimpleNamespace(req_to_token=req_to_token)
+
+    def _fp4_kv(self, layer_id):
+        return None
+
+
+def _sm70_chunk_prefill_kernel(monkeypatch, *, heads, kv_dtype, seq_len):
+    """Run the backend's chunk-prefill route with both SM70 kernels replaced by
+    recorders; return the name of the one it called."""
+    from sglang.kernels.ops.attention import sm70_qsa_grouped_prefill as grouped_mod
+    from sglang.srt.layers.attention.tilelang_fa_v100 import _decode_cuda
+
+    calls = []
+
+    def recorder(name):
+        def kernel(q, *args, **kwargs):
+            calls.append(name)
+            return torch.zeros_like(q)
+
+        return kernel
+
+    monkeypatch.setattr(grouped_mod, "sm70_qsa_grouped_prefill", recorder("grouped"))
+    monkeypatch.setattr(_decode_cuda, "sm70_cuda_qsa_prefill", recorder("per_query"))
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device: (7, 0))
+    rows = 8
+    q = torch.zeros((rows, heads * 256), dtype=torch.float16, device="cuda")
+    k = torch.zeros((64, 1, 256), device="cuda").to(kv_dtype)
+    backend = _PrefillBackend(
+        k, k.clone(), torch.zeros((2, 64), dtype=torch.int32, device="cuda")
+    )
+    layer = SimpleNamespace(tp_q_head_num=heads, head_dim=256, layer_id=0, scaling=1.0)
+    batch = SimpleNamespace(
+        attn_cp_metadata=None,
+        forward_mode=ForwardMode.EXTEND,
+        extend_seq_lens_cpu=[rows],
+        seq_lens_cpu=torch.tensor([seq_len]),
+        extend_seq_lens=torch.tensor([rows], device="cuda"),
+        req_pool_indices=torch.tensor([1], device="cuda"),
+        seq_lens=torch.tensor([seq_len], device="cuda"),
+    )
+    topk = torch.zeros((rows, 2051), dtype=torch.int32, device="cuda")
+    QwenSparseAttnBackend._forward_extend(
+        backend, q, None, None, layer, batch, save_kv_cache=False, topk_indices=topk
+    )
+    assert len(calls) == 1
+    return calls[0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA tensors required")
+@pytest.mark.parametrize(
+    "heads,kv_dtype,seq_len,batch_invariant,env,expected",
+    [
+        (4, torch.float16, 9000, False, None, "grouped"),
+        (4, torch.float16, _CUTOFF, False, None, "grouped"),
+        (4, torch.float16, _CUTOFF + 1, False, None, "per_query"),
+        (4, torch.float16, 1 << 20, False, None, "per_query"),
+        (6, torch.float16, 9000, False, None, "per_query"),
+        (4, torch.float8_e5m2, 9000, False, None, "per_query"),
+        (6, torch.float8_e5m2, 9000, False, None, "per_query"),
+        (4, torch.float16, 9000, True, None, "per_query"),
+        (4, torch.float16, 9000, False, "0", "per_query"),
+        (4, torch.float16, 9000, False, "1", "grouped"),
+    ],
+)
+def test_sm70_qsa_chunk_prefill_kernel_choice(
+    monkeypatch, heads, kv_dtype, seq_len, batch_invariant, env, expected
+):
+    if env is None:
+        monkeypatch.delenv("SGLANG_OPT_SM70_QSA_GROUPED_PREFILL", raising=False)
+    else:
+        monkeypatch.setenv("SGLANG_OPT_SM70_QSA_GROUPED_PREFILL", env)
+    monkeypatch.setattr(
+        qwen_sparse_attn_backend,
+        "is_batch_invariant_mode_enabled",
+        lambda: batch_invariant,
+    )
+    kernel = _sm70_chunk_prefill_kernel(
+        monkeypatch, heads=heads, kv_dtype=kv_dtype, seq_len=seq_len
+    )
+    assert kernel == expected

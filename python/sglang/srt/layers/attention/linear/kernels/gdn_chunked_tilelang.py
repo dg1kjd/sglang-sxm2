@@ -1376,6 +1376,29 @@ def _get_state_output(
     )
 
 
+@lru_cache(maxsize=None)
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def _default_value_block(
+    num_sequences: int, value_heads: int, device: torch.device
+) -> int:
+    """Value columns per chunk-forward CTA when SGLANG_V100_GDN_VALUE_BLOCK is unset.
+
+    A CTA carries its slice of the state through every chunk of its sequence in
+    turn, so its time hardly depends on its width: 16 columns finish in about the
+    time of 32 while all CTAs fit on the GPU at once, and take nearly twice as long
+    once they need a second wave. Chunk-forward per layer on a V100 (80 SMs), one
+    sequence, 16 vs 32 columns: 8 value heads (Qwen4 at TP 4, 64 CTAs at 16) 0.41
+    vs 0.46 ms at 1024 tokens, 2.67 vs 3.10 at 8192; 12 value heads (Qwen3.8 at
+    TP 4, 96 CTAs at 16) 0.72 vs 0.46, 5.28 vs 2.91. Both widths give the same bits.
+    """
+    index = device.index if device.index is not None else torch.cuda.current_device()
+    ctas_at_16 = num_sequences * value_heads * (VALUE_DIM // 16)
+    return 16 if ctas_at_16 <= _sm_count(index) else 32
+
+
 def _column_groups_per_block(
     tokens: int,
     q_heads: int,
@@ -1728,7 +1751,12 @@ def chunked_gdn_sm70(
     if full_tilelang in ("1", "true", "on", "yes"):
         num_sequences = state_indices.numel()
         state_slots = state.shape[0]
-        value_block = int(os.environ.get("SGLANG_V100_GDN_VALUE_BLOCK", "32"))
+        value_block_env = os.environ.get("SGLANG_V100_GDN_VALUE_BLOCK")
+        value_block = (
+            int(value_block_env)
+            if value_block_env is not None
+            else _default_value_block(num_sequences, value_heads, q.device)
+        )
         k_reuse_mode = int(os.environ.get("SGLANG_V100_GDN_K_REUSE_MODE", "3"))
         if value_block not in (16, 32):
             raise ValueError("SGLANG_V100_GDN_VALUE_BLOCK must be 16 or 32")

@@ -9,9 +9,9 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _inputs(lengths, state_dtype=torch.float32):
+def _inputs(lengths, state_dtype=torch.float32, value_heads=12):
     torch.manual_seed(17)
-    q_heads, value_heads, key_dim, value_dim = 4, 12, 128, 128
+    q_heads, key_dim, value_dim = 4, 128, 128
     tokens = sum(lengths)
     mixed_qkv = (
         torch.randn(
@@ -33,7 +33,9 @@ def _inputs(lengths, state_dtype=torch.float32):
         device="cuda",
         dtype=torch.int32,
     )
-    state_indices = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
+    state_indices = torch.tensor(
+        [3, 1][: len(lengths)], device="cuda", dtype=torch.int32
+    )
     state = (
         torch.randn(
             5,
@@ -164,6 +166,63 @@ def test_tilelang_packed_gdn_matches_recurrent_reference(
     torch.testing.assert_close(
         state[[0, 2, 4]], initial_state[[0, 2, 4]], rtol=0, atol=0
     )
+
+
+def test_default_value_block_fills_the_gpu_in_one_wave(monkeypatch):
+    """Unset SGLANG_V100_GDN_VALUE_BLOCK: 16 value columns per chunk-forward CTA
+    while all CTAs fit on the GPU at once, else 32; both give the same bits."""
+    pytest.importorskip("tilelang")
+    from sglang.srt.layers.attention.linear.kernels import gdn_chunked_tilelang as gdn
+
+    device = torch.device("cuda")
+    assert gdn._sm_count(torch.cuda.current_device()) == 80  # V100 SXM2
+    assert gdn._default_value_block(1, 8, device) == 16  # 64 CTAs at 16 columns
+    assert gdn._default_value_block(2, 8, device) == 32  # 128
+    assert gdn._default_value_block(1, 12, device) == 32  # 96
+
+    chosen = []
+    real = gdn._get_chunk_forward
+
+    def recording(*args, **kwargs):
+        chosen.append(kwargs["value_block"])
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(gdn, "_get_chunk_forward", recording)
+    results = []
+    for value_block in (None, "32"):
+        if value_block is None:
+            monkeypatch.delenv("SGLANG_V100_GDN_VALUE_BLOCK", raising=False)
+        else:
+            monkeypatch.setenv("SGLANG_V100_GDN_VALUE_BLOCK", value_block)
+        (
+            mixed_qkv,
+            gate_a,
+            gate_b,
+            a_log,
+            dt_bias,
+            cu_seqlens,
+            state_indices,
+            initial_state,
+        ) = _inputs([1031], value_heads=8)
+        state = initial_state.clone()
+        output, _ = gdn.packed_chunked_gdn_sm70(
+            mixed_qkv,
+            gate_a,
+            gate_b,
+            q_heads=4,
+            value_heads=8,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            scale=128**-0.5,
+            state=state,
+            state_indices=state_indices,
+            cu_seqlens=cu_seqlens,
+        )
+        results.append((output, state))
+
+    assert chosen == [16, 32]
+    torch.testing.assert_close(results[0][0], results[1][0], rtol=0, atol=0)
+    torch.testing.assert_close(results[0][1], results[1][1], rtol=0, atol=0)
 
 
 def test_tilelang_recurrent_gdn_writes_chunk_entry_checkpoints():

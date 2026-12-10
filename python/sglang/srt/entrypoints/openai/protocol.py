@@ -2593,6 +2593,16 @@ class MessageProcessingResult:
         Callable[[], Optional[ToolCallConstraint]]
     ] = None
     uses_response_template: bool = False
+    # Multimodal models: decodes ``prompt`` from ``prompt_ids`` on first use.
+    # Only a request sent to the engine as text needs it; read it through
+    # prompt_text().
+    prompt_decoder: Optional[Callable[[], str]] = None
+
+    def prompt_text(self) -> str:
+        if self.prompt_decoder is not None:
+            self.prompt = self.prompt_decoder()
+            self.prompt_decoder = None
+        return self.prompt
 
 
 class ToolCallProcessingResult(NamedTuple):

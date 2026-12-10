@@ -88,7 +88,9 @@ services:
   qwen4:
     <<: *v100
     profiles: [qwen4]
-    command: [qwen4, mtp]
+    # DFlash2 draft, 8-token blocks (NVFP4; the draft downloads next to the model). With
+    # QWEN4_CHECKPOINT=Qwen4-35B-A3B (BF16) use `command: [qwen4, mtp]`: dflash is measured on NVFP4.
+    command: [qwen4, dflash]
     # NUMA placement of the 1 GiB hugepage host tables, as for qwen38.
     cap_add: [SYS_NICE]
     environment:

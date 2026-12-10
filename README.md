@@ -23,7 +23,7 @@ SXM2 (NVLink) is only needed for speed. Any set of 32 GB V100s should work, PCIe
 | **[Hy4-flash](docs/v100/Hy4-flash.md)**, 220B MoE, NVFP4, DFly | 8× V100 32 GB | 262k | New. Fast tool-call turns over the full 262k context, image and video input. Still being evaluated against GLM-5.3-Flash |
 | **[MiniMax-H3](docs/v100/MiniMax-H3.md)**, video + audio | 4× V100 32 GB | 4–15 s clips | Text-to-video, keyframes, reference image/video/audio |
 | **[SenseNova-Loop-9B](docs/v100/SenseNova-Loop-9B.md)**, 9B looped, fp16 *(experimental)* | 4× V100 32 GB | 262k | Experimental. A small model with image input, 12 parallel requests per 4 GPUs. With 8 GPUs, `SENSENOVA_DP=2` runs a second copy |
-| **[Qwen4-35B-A3B](docs/v100/Qwen4-35B-A3B.md)**, 35B MoE (3B active), official BF16 or NVFP4, MTP *(day-0)* | 4× V100 32 GB | 1M | New, day-0. Image and video input. The full 1M context on four cards, ~250 tok/s with MTP (NVFP4), ~200 (BF16) |
+| **[Qwen4-35B-A3B](docs/v100/Qwen4-35B-A3B.md)**, 35B MoE (3B active), official BF16 or NVFP4, MTP or DFlash2 *(day-0)* | 4× V100 32 GB | 1M | New, day-0. Image and video input. The full 1M context on four cards. NVFP4 with the DFlash2 draft ~510 tok/s on code, ~250 on mixed text; MTP ~250 (NVFP4), ~200 (BF16) |
 
 Each model page has the full measurements, the exact launch recipe, and why each flag has its value. Other models may load, but they are untested here.
 
@@ -179,10 +179,12 @@ FLASH_NEXT_MODEL=~/models/Qwen3.8-Flash-Next-NVFP4-QAD bash scripts/serve_qwen38
 hf download Qwen/Qwen4-35B-A3B --revision 849378c8db0d4537b7c6731738147378729d8920 \
   --local-dir ~/models/Qwen4-35B-A3B
 QWEN4_MODEL=~/models/Qwen4-35B-A3B bash scripts/serve_qwen4_35b_a3b_v100.sh
-# or local-inference-lab's NVFP4 export: ~250 tok/s with `mtp`, full 1M context
+# or local-inference-lab's NVFP4 export with RadixArk's DFlash2 draft: ~510 tok/s on code, full 1M context
 hf download local-inference-lab/Qwen4-35B-A3B-NVFP4 --revision 42496ec4a707b56858943534cf3cd5b5aab93f15 \
   --exclude "*.py" --local-dir ~/models/Qwen4-35B-A3B-NVFP4
-QWEN4_MODEL=~/models/Qwen4-35B-A3B-NVFP4 bash scripts/serve_qwen4_35b_a3b_v100.sh mtp
+hf download RadixArk/Qwen4-35B-A3B-Dflash2 --revision 162f0a55c9d0649a91eaf7d4514df15f6c5c95c8 \
+  --exclude "*.py" --local-dir ~/models/Qwen4-35B-A3B-Dflash2
+QWEN4_MODEL=~/models/Qwen4-35B-A3B-NVFP4 bash scripts/serve_qwen4_35b_a3b_v100.sh dflash
 
 # DeepSeek-V4.1-Flash, 8 GPUs (reserve 1 GiB hugepages and turn MGLRU off first, see its page)
 hf download deepseek-ai/DeepSeek-V4.1-Flash --revision dba1be0a40aa45a94ad051997016db3960a90277 \

@@ -534,6 +534,11 @@ class QSAIndexer(MultiPlatformOp):
         )
         return torch.cat([rotated, tensor[..., rotary_dim:]], dim=-1)
 
+    def prefill_selection_width(self) -> int:
+        """Columns of a prefill selection (``select_prefill_tokens``): the
+        token budget plus the partial block at either end."""
+        return self.token_topk + self.compress_ratio - 1
+
     def select_prefill_tokens(
         self,
         q: torch.Tensor,
@@ -559,7 +564,7 @@ class QSAIndexer(MultiPlatformOp):
         of its ranks and all-gathers the block indices."""
         rows = q.shape[0]
         output = torch.empty(
-            (rows, self.token_topk + self.compress_ratio - 1),
+            (rows, self.prefill_selection_width()),
             dtype=torch.int32,
             device=q.device,
         )

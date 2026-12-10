@@ -304,14 +304,26 @@ class TestChatTemplateCache(CustomTestCase):
         return self.chat._render_and_encode_chat_template(**kwargs)
 
     def test_cache_hit_reuses_render_encode_and_returns_an_owned_id_list(self):
-        first = self._render()
-        first[0].append(99)
-        second = self._render()
+        first_ids, first_text = self._render()
+        first_ids.append(99)
+        second_ids, second_text = self._render()
 
-        self.assertEqual(second, ([11, 12], "decoded"))
+        self.assertEqual(second_ids, [11, 12])
+        self.assertEqual(second_text(), "decoded")
+        self.assertEqual(first_text(), "decoded")
         self.tokenizer_manager.tokenizer.apply_chat_template.assert_called_once()
         self.tokenizer_manager.tokenizer.encode.assert_called_once()
         self.tokenizer_manager.tokenizer.decode.assert_called_once()
+
+    def test_prompt_text_is_decoded_only_when_read(self):
+        """A text-only turn goes to the engine as ids: decoding a long
+        conversation back to text on every turn would be wasted work."""
+        _, prompt_text = self._render()
+        self.tokenizer_manager.tokenizer.decode.assert_not_called()
+
+        self.assertEqual(prompt_text(), "decoded")
+        self.assertEqual(prompt_text(), "decoded")
+        self.tokenizer_manager.tokenizer.decode.assert_called_once_with([11, 12])
 
     def test_cache_key_includes_template_and_encode_options(self):
         self._render()
@@ -1877,6 +1889,51 @@ class ServingChatTestCase(CustomTestCase):
                 else:
                     self.assertEqual(adapted.text, "rendered prompt")
                     self.assertIsNone(adapted.input_ids)
+
+    def test_multimodal_prompt_text_is_decoded_only_when_sent_as_text(self):
+        self.tm.model_config.is_multimodal = True
+        _use_chat_encoding(self.chat, None)
+        self.template_manager.chat_template_name = None
+        self.chat._tokenizer_auto_adds_specials = False
+        self.chat._prompt_text_round_trip_is_lossy = False
+        self.tm.model_config.hf_config.architectures = ["LlamaForCausalLM"]
+        for image_data in (None, ["image"]):
+            with self.subTest(image_data=image_data):
+                decoder = Mock(return_value="decoded prompt")
+                processed = MessageProcessingResult(
+                    prompt="",
+                    prompt_ids=[11, 22, 33],
+                    image_data=image_data,
+                    audio_data=None,
+                    video_data=None,
+                    modalities=[],
+                    stop=[],
+                    prompt_decoder=decoder,
+                )
+                with patch.object(
+                    self.chat, "_process_messages", return_value=processed
+                ):
+                    adapted, _ = self.chat._convert_to_internal_request(self.basic_req)
+                if image_data is None:
+                    decoder.assert_not_called()
+                    self.assertEqual(adapted.input_ids, [11, 22, 33])
+                else:
+                    decoder.assert_called_once_with()
+                    self.assertEqual(adapted.text, "decoded prompt")
+
+    def test_jinja_render_on_a_multimodal_model_defers_the_decode(self):
+        self.tm.tokenizer.apply_chat_template.return_value = "rendered"
+        self.tm.tokenizer.encode.return_value = [11, 12]
+        self.tm.tokenizer.decode.return_value = "decoded"
+
+        result = self.chat._apply_jinja_template(
+            self.basic_req, None, is_multimodal=True
+        )
+
+        self.tm.tokenizer.decode.assert_not_called()
+        self.assertEqual(result.prompt_ids, [11, 12])
+        self.assertEqual(result.prompt_text(), "decoded")
+        self.tm.tokenizer.decode.assert_called_once_with([11, 12])
 
     def test_chat_applies_pd_header_overrides(self):
         request = ChatCompletionRequest(

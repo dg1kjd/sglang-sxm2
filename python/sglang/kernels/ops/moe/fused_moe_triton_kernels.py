@@ -1337,6 +1337,9 @@ def _moe_sum_reduce_kernel(
     BLOCK_DIM: tl.constexpr,
     NUM_STAGE: tl.constexpr,
     USE_GDC: tl.constexpr = False,
+    topk_ids_ptr=None,
+    topk_ids_stride_0=0,
+    HAS_ROUTE_MASK: tl.constexpr = False,
 ):
     input_stride_0 = tl.cast(input_stride_0, dtype=tl.int64)
     input_stride_1 = tl.cast(input_stride_1, dtype=tl.int64)
@@ -1360,9 +1363,19 @@ def _moe_sum_reduce_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
     for i in tl.range(0, topk_num, num_stages=NUM_STAGE):
+        load_mask = mask_token[:, None] & mask_dim[None, :]
+        if HAS_ROUTE_MASK:
+            # A route with a negative expert id was never written by the GEMM;
+            # it adds +0.0, exactly what a zero-filled row would add.
+            route_ids = tl.load(
+                topk_ids_ptr + offs_token * topk_ids_stride_0 + i,
+                mask=mask_token,
+                other=-1,
+            )
+            load_mask = load_mask & (route_ids >= 0)[:, None]
         tile = tl.load(
             base_ptrs + i * input_stride_1,
-            mask=mask_token[:, None] & mask_dim[None, :],
+            mask=load_mask,
             other=0.0,
         )
         accumulator += tile.to(tl.float32)
@@ -1378,13 +1391,24 @@ def _moe_sum_reduce_kernel(
 
 
 def moe_sum_reduce_triton(
-    input: torch.Tensor, output: torch.Tensor, routed_scaling_factor: float
+    input: torch.Tensor,
+    output: torch.Tensor,
+    routed_scaling_factor: float,
+    topk_ids: Optional[torch.Tensor] = None,
 ):
+    """output[t] = routed_scaling_factor * sum_k input[t, k], summed in fp32.
+
+    ``topk_ids`` [token_num, topk_num] (optional): routes with a negative id are
+    skipped, so their rows of ``input`` may hold anything (the SM70 Marlin MoE
+    leaves them unwritten). The result equals the sum over a zero-filled input.
+    """
     assert input.is_contiguous()
     assert output.is_contiguous()
 
     token_num, topk_num, hidden_dim = input.shape
     assert output.shape[0] == token_num and output.shape[1] == hidden_dim
+    if topk_ids is not None:
+        assert topk_ids.shape == (token_num, topk_num) and topk_ids.stride(1) == 1
 
     BLOCK_M = 1
     BLOCK_DIM = 2048
@@ -1410,6 +1434,9 @@ def moe_sum_reduce_triton(
         BLOCK_DIM=BLOCK_DIM,
         NUM_STAGE=NUM_STAGE,
         num_warps=num_warps,
+        topk_ids_ptr=topk_ids,
+        topk_ids_stride_0=topk_ids.stride(0) if topk_ids is not None else 0,
+        HAS_ROUTE_MASK=topk_ids is not None,
         **pdl_kwargs,
     )
     return

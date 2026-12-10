@@ -28,7 +28,8 @@ Two Triton kernels:
 bit-equivalently and returns True, otherwise returns False (doing nothing) so
 the caller falls back to ``extend_attention_fwd``. Supported case: causal
 (topk=1) verify with a constant per-sequence extend length, optionally with
-per-head attention sinks (gpt-oss); no sliding-window / logit-cap /
+per-head attention sinks (gpt-oss) and a sliding window over the prefix
+without a custom mask (the DFlash draft's window layers); no logit-cap /
 xai-temperature. Correctness is never violated.
 """
 
@@ -107,6 +108,33 @@ def choose_n_splits(avg_seqlen):
     return n
 
 
+# Windowed calls (the DFlash draft's sliding-window layers) read at most the
+# window per sequence and run at small batch, where (bs, h_q, 4) programs leave
+# most SMs idle. Split until the grid holds about 128 programs, keeping at least
+# 16 keys per split; the combine kernel then gets more warps for the wider
+# split tile. V100, 4 q heads / 1 KV head, D 128, bs 1, stage 1 + combine:
+# 2048 keys, 8 rows: 16 splits 42 us (8: 65 us, 4: 95 us); 1000 keys: 16 splits
+# 30 us (8: 64 us); 400 keys, 4 rows: 16 splits 16 us (4: 32 us). 8 splits take
+# 83 us at bs 4, any count ~150 us at bs 8.
+_WINDOW_TARGET_PROGRAMS = 128
+_WINDOW_MIN_KEYS_PER_SPLIT = 16
+_WINDOW_MAX_SPLITS = 16
+_WINDOW_COMBINE_WARPS = 4
+
+
+def choose_window_n_splits(span, base_programs):
+    """N_SPLITS (power of two, 4..16) for a windowed call over ``span`` keys per
+    sequence with ``base_programs`` = bs * h_q. Static shapes only (graph-safe)."""
+    n = 4
+    while (
+        n < _WINDOW_MAX_SPLITS
+        and base_programs * n < _WINDOW_TARGET_PROGRAMS
+        and span >= 2 * n * _WINDOW_MIN_KEYS_PER_SPLIT
+    ):
+        n *= 2
+    return n
+
+
 @triton.jit
 def _verify_prefix_stage1(
     Q,  # [extend_tokens, H_Q, D]
@@ -142,6 +170,7 @@ def _verify_prefix_stage1(
     BLOCK_DV: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MIN_BLOCK_KV: tl.constexpr,
+    SLIDING_WINDOW_SIZE: tl.constexpr = -1,
 ):
     cur_batch = tl.program_id(0)
     cur_head = tl.program_id(1)
@@ -161,11 +190,20 @@ def _verify_prefix_stage1(
     cur_batch_kv_start_idx = tl.load(kv_indptr + cur_batch)
     cur_batch_seq_len = tl.load(kv_indptr + cur_batch + 1) - cur_batch_kv_start_idx
 
+    # Sliding window, as in extend_attention_fwd: draft row l sits at position
+    # seq_len + l and sees prefix key n iff seq_len + l <= n + SLIDING_WINDOW_SIZE.
+    # Keys before seq_len - SLIDING_WINDOW_SIZE are hidden from every row, so the
+    # splits cover only [kv_lo, seq_len).
+    kv_lo = 0
+    if SLIDING_WINDOW_SIZE > 0:
+        kv_lo = tl.maximum(cur_batch_seq_len - SLIDING_WINDOW_SIZE, 0)
+
     # split sizing identical to the decode kernel
     kv_len_per_split = (
-        tl.cdiv(tl.cdiv(cur_batch_seq_len, N_SPLITS), MIN_BLOCK_KV) * MIN_BLOCK_KV
+        tl.cdiv(tl.cdiv(cur_batch_seq_len - kv_lo, N_SPLITS), MIN_BLOCK_KV)
+        * MIN_BLOCK_KV
     )
-    split_kv_start = kv_len_per_split * split_kv_id
+    split_kv_start = kv_lo + kv_len_per_split * split_kv_id
     split_kv_end = tl.minimum(split_kv_start + kv_len_per_split, cur_batch_seq_len)
 
     e_max = tl.zeros([L_EXT], dtype=tl.float32) - float("inf")
@@ -208,6 +246,11 @@ def _verify_prefix_stage1(
             qk *= sm_scale * k_scale  # fp8 dequant of prefix K (k_scale==1 if bf16)
             # NO causal mask: full prefix is visible to all draft tokens.
             qk = tl.where(n_mask[None, :], qk, float("-inf"))
+            if SLIDING_WINDOW_SIZE > 0:
+                in_window = (cur_batch_seq_len + offs_l[:, None]) <= (
+                    offs_n[None, :] + SLIDING_WINDOW_SIZE
+                )
+                qk = tl.where(in_window, qk, float("-inf"))
 
             # V block: [BLOCK_N, Dv]
             offs_buf_v = kv_loc[:, None] * stride_buf_vbs + base_offs_v
@@ -218,8 +261,14 @@ def _verify_prefix_stage1(
             )
 
             n_e_max = tl.maximum(tl.max(qk, 1), e_max)
-            re_scale = tl.exp(e_max - n_e_max)
-            p = tl.exp(qk - n_e_max[:, None])
+            if SLIDING_WINDOW_SIZE > 0:
+                # The window can hide a whole tile from a row; keep that row's
+                # running sums at zero instead of exp(-inf - -inf) = NaN.
+                n_e_max_safe = tl.where(n_e_max > float("-inf"), n_e_max, 0.0)
+            else:
+                n_e_max_safe = n_e_max
+            re_scale = tl.exp(e_max - n_e_max_safe)
+            p = tl.exp(qk - n_e_max_safe[:, None])
             acc *= re_scale[:, None]
             acc += tl.dot(p.to(v.dtype), v)
             e_sum = e_sum * re_scale + tl.sum(p, 1)
@@ -235,9 +284,18 @@ def _verify_prefix_stage1(
             + offs_l[:, None] * stride_ol
             + offs_dv[None, :]
         )
+        if SLIDING_WINDOW_SIZE > 0:
+            # A row that saw no key of this split stores the -inf sentinel lse,
+            # which stage 2 already skips.
+            row_ran = e_sum > 0.0
+            split_out = tl.where(row_ran[:, None], acc / e_sum[:, None], 0.0)
+            split_lse = tl.where(row_ran, e_max + tl.log(e_sum), float("-inf"))
+        else:
+            split_out = acc / e_sum[:, None]
+            split_lse = e_max + tl.log(e_sum)
         tl.store(
             Att_Out + offs_o,
-            acc / e_sum[:, None],
+            split_out,
             mask=mask_l[:, None] & (offs_dv[None, :] < V_HEAD_DIM),
         )
 
@@ -247,7 +305,7 @@ def _verify_prefix_stage1(
             + split_kv_id * stride_ls
             + offs_l
         )
-        tl.store(Att_Lse + offs_lse, e_max + tl.log(e_sum), mask=mask_l)
+        tl.store(Att_Lse + offs_lse, split_lse, mask=mask_l)
     else:
         # split did not run: write a sentinel lse so stage2 can ignore it.
         offs_lse = (
@@ -486,6 +544,7 @@ class VerifySplitKV:
         sm_scale,
         k_scale,
         v_scale,
+        sliding_window_size=-1,
     ):
         grid = (bs, self.h_q, self.n_splits)
         _verify_prefix_stage1[grid](
@@ -522,13 +581,23 @@ class VerifySplitKV:
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             BLOCK_N=self.block_n,
             MIN_BLOCK_KV=_MIN_BLOCK_KV,
+            SLIDING_WINDOW_SIZE=sliding_window_size,
             num_warps=self.num_warps,
             num_stages=1,
             **_AMD_LAUNCH_KWARGS,
         )
 
     def _run_combine_kernel(
-        self, bs, q_extend, k_extend, v_extend, o_out, qo_indptr, sm_scale, sinks
+        self,
+        bs,
+        q_extend,
+        k_extend,
+        v_extend,
+        o_out,
+        qo_indptr,
+        sm_scale,
+        sinks,
+        num_warps=1,
     ):
         grid = (bs, self.h_q)
         _verify_combine_stage2[grid](
@@ -564,7 +633,7 @@ class VerifySplitKV:
             BLOCK_DMODEL=triton.next_power_of_2(self.head_dim),
             BLOCK_DV=triton.next_power_of_2(self.v_head_dim),
             HAS_SINK=sinks is not None,
-            num_warps=1,
+            num_warps=num_warps,
             num_stages=1,
         )
 
@@ -583,6 +652,7 @@ class VerifySplitKV:
         k_scale=1.0,
         v_scale=1.0,
         sinks=None,
+        sliding_window_size=-1,
     ):
         if o_out is None:
             o_out = torch.empty(
@@ -605,6 +675,7 @@ class VerifySplitKV:
             sm_scale,
             k_scale,
             v_scale,
+            sliding_window_size=sliding_window_size,
         )
         # 2+3+4. fused combine + draft-draft + merge (+ sink)
         self._run_combine_kernel(
@@ -616,6 +687,7 @@ class VerifySplitKV:
             qo_indptr,
             sm_scale,
             sinks,
+            num_warps=_WINDOW_COMBINE_WARPS if sliding_window_size > 0 else 1,
         )
         return o_out
 
@@ -684,9 +756,19 @@ def can_handle(
     speculative topk == 1. The caller therefore MUST gate enablement on topk == 1
     (TritonAttnBackend does: ``use_verify_splitkv = ... and self.topk == 1``).
     At topk > 1 the tree is not causal and this path must stay disabled."""
-    # No exotic features (sinks excepted, checked below).
+    # No exotic features (sinks and a plain sliding window excepted).
     if sliding_window_size is not None and sliding_window_size > 0:
-        return False
+        # The window mask is applied to the prefix only. The draft-draft block
+        # stays unmasked, which is exact while every draft row sees all earlier
+        # draft keys (extend length <= window). A custom mask would also need
+        # the window's mask offsets; leave that case to extend_attention_fwd.
+        if custom_mask is not None:
+            return False
+        try:
+            if int(max_len_extend) > sliding_window_size:
+                return False
+        except (TypeError, ValueError):
+            return False
     if logit_cap and logit_cap > 0:
         return False
     if xai_temperature_len is not None and xai_temperature_len > 0:
@@ -829,7 +911,13 @@ def verify_splitkv_fwd(
     # mixed-length batches stay correct -- shorter seqs simply write fewer
     # active splits (the rest emit the -inf lse sentinel, ignored in stage2).
     avg_seqlen = kv_indices.shape[0] / max(1, bs)
-    n_splits = choose_n_splits(avg_seqlen)
+    windowed = sliding_window_size is not None and sliding_window_size > 0
+    if windowed:
+        n_splits = choose_window_n_splits(
+            min(avg_seqlen, sliding_window_size), bs * h_q
+        )
+    else:
+        n_splits = choose_n_splits(avg_seqlen)
 
     # Size scratch by the stable max_bs (backend passes req_to_token_pool size);
     # fall back to this call's bs if not provided / smaller.
@@ -859,6 +947,7 @@ def verify_splitkv_fwd(
         k_scale=k_scale,
         v_scale=v_scale,
         sinks=sinks,
+        sliding_window_size=sliding_window_size if windowed else -1,
     )
 
     return True

@@ -11,6 +11,7 @@ from transformers import PretrainedConfig
 
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
+from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import GemmaRMSNorm
 from sglang.srt.layers.logits_processor import LogitsProcessor
@@ -244,6 +245,14 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 hidden_states, hc_hidden_states = model_output
             else:
                 hidden_states = model_output
+            if hc_hidden_states is not None and layernorm_sp.runs_sp(
+                forward_batch.forward_mode, input_ids.shape[0]
+            ):
+                # Under --enable-layernorm-sp each rank holds its own rows of the
+                # streams; the next draft step indexes them by request position.
+                hc_hidden_states = layernorm_sp.sp_exit_gather(
+                    hc_hidden_states, num_tokens=input_ids.shape[0]
+                )
 
         logits_output = self.logits_processor(
             input_ids, hidden_states, self.lm_head, forward_batch

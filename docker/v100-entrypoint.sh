@@ -33,7 +33,7 @@ case "${1:-}" in
     exec bash scripts/serve_qwen38_flash_next_nvfp4_v100.sh "$@" ;;
   qwen4)
     shift; smoke
-    [[ $# -gt 0 ]] || set -- mtp
+    [[ $# -gt 0 ]] || set -- dflash
     exec bash scripts/serve_qwen4_35b_a3b_v100.sh "$@" ;;
   dsv41)
     shift; smoke

@@ -33,8 +33,10 @@ runs in MTP verify, which is where most decode time goes: at bs=1 a decode
 round is 96 mix calls at M=4 (48 layers x 2 modules) against 6 at M=1.
 The exact FP16 shape uses native CUDA with vector loads and four parallel
 branch reductions per warp. Each CTA keeps its slice of one or two token
-rows in FP32 registers across several output rows. SGLANG_SM70_HC_NATIVE=0 selects the previous paths;
-SGLANG_SM70_MTP_HC=0 disables only the batched native path.
+rows in FP32 registers across several output rows. Qwen4 at 8, 12 and 16 rows
+(DFlash blocks of 8, several MTP requests) uses tensor-core kernels instead.
+SGLANG_SM70_HC_NATIVE=0 selects the previous paths; SGLANG_SM70_MTP_HC=0
+disables only the batched native paths.
 """
 
 from __future__ import annotations
@@ -44,7 +46,10 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
-from sglang.kernels.ops.elementwise.sm70_hc_mix import LOWRANK_BY_WIDTH
+from sglang.kernels.ops.elementwise.sm70_hc_mix import (
+    LOWRANK_BY_WIDTH,
+    MMA_ROWS_BY_WIDTH,
+)
 from sglang.srt.environ import envs
 from sglang.srt.utils import is_npu
 
@@ -124,28 +129,47 @@ def _sm70_hc_down_gemv_rows_kernel(
 # Above 4 rows the single-CTA-per-output-row shape loses to cuBLAS, which is
 # nearly M-independent here. Measured on V100 for the down+up pair against the
 # compiled fallback: M=1 21.4 us vs 32.8, M=4 25.8 vs 31.7, M=12 124.4 vs 33.5.
-# bs=1 verify is M=4, which is 95% of production decode. The native kernels
-# exist for 1, 2 and 4 rows; under CUDA-graph replay with different weights on
-# every call the pair now takes 19.8 us at M=1 and 22.2 us at M=4.
+# The native kernels exist for 1, 2 and 4 rows; under CUDA-graph replay with
+# different weights on every call the pair now takes 19.8 us at M=1 and 22.2 us
+# at M=4. MMA_ROWS_BY_WIDTH adds the tensor-core row counts.
 _SM70_MAX_MIX_ROWS = 4
 
 
+def _sm70_mma_rows(x: torch.Tensor, *operands: torch.Tensor) -> bool:
+    return (
+        x.shape[0] in MMA_ROWS_BY_WIDTH.get(x.shape[1], ())
+        and x.data_ptr() % 16 == 0
+        and all(t.data_ptr() % 16 == 0 for t in operands)
+        and envs.SGLANG_SM70_HC_NATIVE.get()
+        and envs.SGLANG_SM70_MTP_HC.get()
+    )
+
+
 def sm70_hc_down_gemv_silu(
-    x: torch.Tensor, w_down: torch.Tensor, hc_count: int
+    x: torch.Tensor,
+    w_down: torch.Tensor,
+    hc_count: int,
+    w_up: torch.Tensor | None = None,
+    tickets: torch.Tensor | None = None,
 ) -> torch.Tensor:
     if (
         hc_count == 4
         and x.ndim == 2
-        and x.shape[0] in (1, 2, 4)
         and w_down.shape == (LOWRANK_BY_WIDTH.get(x.shape[1]), x.shape[1])
-        and x.data_ptr() % 16 == 0
-        and w_down.data_ptr() % 16 == 0
-        and envs.SGLANG_SM70_HC_NATIVE.get()
-        and (x.shape[0] == 1 or envs.SGLANG_SM70_MTP_HC.get())
+        and (
+            (
+                x.shape[0] in (1, 2, 4)
+                and x.data_ptr() % 16 == 0
+                and w_down.data_ptr() % 16 == 0
+                and envs.SGLANG_SM70_HC_NATIVE.get()
+                and (x.shape[0] == 1 or envs.SGLANG_SM70_MTP_HC.get())
+            )
+            or _sm70_mma_rows(x, w_down)
+        )
     ):
         from sglang.kernels.ops.elementwise.sm70_hc_mix import hc_down
 
-        return hc_down(x, w_down)
+        return hc_down(x, w_down, prefetch=w_up, tickets=tickets)
     rows = x.shape[0]
     out = torch.empty((rows, w_down.shape[0]), dtype=x.dtype, device=x.device)
     if rows == 1:
@@ -184,7 +208,7 @@ def sm70_hc_down_gemv_silu_supported(
         and w_down.dtype == torch.float16
         and w_up.dtype == torch.float16
         and x.dim() == 2
-        and 1 <= x.shape[0] <= _SM70_MAX_MIX_ROWS
+        and (1 <= x.shape[0] <= _SM70_MAX_MIX_ROWS or _sm70_mma_rows(x, w_down, w_up))
         and x.shape[1] in LOWRANK_BY_WIDTH
         and w_down.shape == (LOWRANK_BY_WIDTH[x.shape[1]], x.shape[1])
         and w_up.shape == (x.shape[1], LOWRANK_BY_WIDTH[x.shape[1]])
@@ -270,15 +294,20 @@ def sm70_hc_up_gemv_reduce(
     if (
         hc_count == 4
         and x.ndim == 2
-        and x.shape[0] in (1, 2, 4)
         and x.shape[1] == 4 * hidden_size
         and x.shape[1] in LOWRANK_BY_WIDTH
         and activated_down.shape == (x.shape[0], LOWRANK_BY_WIDTH[x.shape[1]])
         and w_up.shape == (x.shape[1], LOWRANK_BY_WIDTH[x.shape[1]])
-        and activated_down.data_ptr() % 16 == 0
-        and w_up.data_ptr() % 16 == 0
-        and envs.SGLANG_SM70_HC_NATIVE.get()
-        and (x.shape[0] == 1 or envs.SGLANG_SM70_MTP_HC.get())
+        and (
+            (
+                x.shape[0] in (1, 2, 4)
+                and activated_down.data_ptr() % 16 == 0
+                and w_up.data_ptr() % 16 == 0
+                and envs.SGLANG_SM70_HC_NATIVE.get()
+                and (x.shape[0] == 1 or envs.SGLANG_SM70_MTP_HC.get())
+            )
+            or _sm70_mma_rows(x, activated_down, w_up)
+        )
     ):
         from sglang.kernels.ops.elementwise.sm70_hc_mix import hc_up
 

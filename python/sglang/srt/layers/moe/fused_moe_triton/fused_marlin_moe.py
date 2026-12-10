@@ -350,9 +350,22 @@ def fused_marlin_moe(
         device=hidden_states.device,
         dtype=hidden_states.dtype,
     )
-    # Marlin skips masked expert rows; on sm70 their shared cache must start at
-    # zero (no zero_inactive_output there).
-    intermediate_cache13 = (torch.zeros if is_sm70 else torch.empty)(
+    # Marlin skips masked expert rows; on sm70 (no zero_inactive_output there)
+    # whoever reads the down output must not see them. The Triton sum-reduce
+    # skips negative route ids itself, so only the other readers need the
+    # zero-fill (an S x hidden fp16 memset per call).
+    masked_sum = (
+        is_sm70
+        and topk_ids.stride(-1) == 1
+        and not (is_expert_parallel or expert_map is not None)
+        and not no_combine
+        and not is_mxfp4_marlin
+        and wide_output_scale == 1.0
+        and not _has_sgl_moe_sum_reduce
+    )
+    intermediate_cache13 = (
+        torch.zeros if is_sm70 and not masked_sum else torch.empty
+    )(
         (M * topk * max(gemm1_n, K),),
         device=hidden_states.device,
         dtype=hidden_states.dtype,
@@ -553,5 +566,6 @@ def fused_marlin_moe(
                 intermediate_cache3,
                 output,
                 routed_scaling_factor,
+                topk_ids=topk_ids if masked_sum else None,
             )
         return output

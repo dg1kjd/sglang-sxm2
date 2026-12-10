@@ -104,7 +104,15 @@ def sm70_nvfp4_moe_decode(
             (num_routes, gate_up), dtype=torch.float32, device=device
         )
         activated = torch.empty((0,), dtype=torch.float16, device=device)
-        down_partials = torch.empty((0,), dtype=torch.float32, device=device)
+        # Rows > 4 run the expert-major path: per-route down products, folded
+        # per token in a separate launch.
+        down_partials = torch.empty(
+            (num_routes, shape.down_split_k, hidden_states.shape[1])
+            if batch_size > 4
+            else (0,),
+            dtype=torch.float32,
+            device=device,
+        )
     else:
         gate_up_partials = torch.empty(
             (shape.split_k, num_routes, gate_up), dtype=torch.float32, device=device
@@ -134,12 +142,13 @@ def sm70_nvfp4_moe_decode(
         output,
     )
     if aligned:
-        route_groups = torch.empty(
-            (num_routes + 1 if batch_size > 4 else 0, 2),
+        # Rows > 4: one 8-int32 work item row per route, written by gate_up.
+        item_table = torch.empty(
+            (num_routes if batch_size > 4 else 0, 8),
             dtype=torch.int32,
             device=device,
         )
-        ext.decode(*operands, route_groups)
+        ext.decode(*operands, item_table)
     else:
         ext.decode_legacy(*operands)
     return output

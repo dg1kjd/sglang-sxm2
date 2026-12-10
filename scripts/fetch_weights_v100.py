@@ -5,7 +5,7 @@
     python -I scripts/fetch_weights_v100.py --check <model> <dir>  check an existing <dir>
     python -I scripts/fetch_weights_v100.py --list                 models, repos, sizes
 
-<model> is a key of v100_weights.json (glm53, qwen38, dsv41, hy4, h3, sensenova).
+<model> is a key of v100_weights.json (glm53, qwen38, dsv41, hy4, h3, sensenova, qwen4, qwen4-nvfp4, qwen4-dflash2).
 The serve scripts run the download when SGLANG_V100_FETCH_WEIGHTS=1 and their
 model directory does not exist; the Docker services set that by default.
 

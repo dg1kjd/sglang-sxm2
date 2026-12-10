@@ -479,6 +479,18 @@ register_kernel(
         ),
     )
 )
+# SM70 QSA sparse chunk-prefill, 4 q heads per kv head, D256 fp16 KV, one
+# request: 16 rows per position // 16 on HMMA over the union of their selections.
+register_kernel(
+    KernelSpec(
+        op="attention.sm70_qsa_grouped_prefill",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.sm70_qsa_grouped_prefill:sm70_qsa_grouped_prefill",
+        capabilities=frozenset(
+            {CapabilityRequirement.cuda(min_sm=(7, 0), max_sm=(7, 0))}
+        ),
+    )
+)
 # SM70 Hunyuan-4-Flash IndexPool indexer: fp16 pooled keys and queries,
 # HMMA scores, exact top-k with token expansion.
 register_kernel(

@@ -52,6 +52,19 @@ for _mod, _fn in [
     )
 del _mod, _fn
 
+# Sequence-parallel reduce-scatter / all-gather over the custom all-reduce's
+# pull plane (no multicast needed; the reduce-scatter sums like the all-reduce).
+for _fn in ("custom_reduce_scatter", "custom_all_gather"):
+    register_kernel(
+        KernelSpec(
+            op=f"communication.{_fn}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.communication.custom_sp_collective:{_fn}",
+            capabilities=CUDA_ONLY,
+        )
+    )
+del _fn
+
 register_kernel(
     KernelSpec(
         op="communication.engram_gather_peer",

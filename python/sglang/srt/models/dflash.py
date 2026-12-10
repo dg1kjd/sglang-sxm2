@@ -118,6 +118,13 @@ if _muse_gfx95_like:
         conv_finish_add_rmsnorm,
         conv_prepare,
     )
+if _is_cuda:
+    from sglang.kernels.ops.speculative.dflash_grouped_conv import (
+        conv_finish_add_rmsnorm as conv_finish_add_rmsnorm_fp32,
+    )
+    from sglang.kernels.ops.speculative.dflash_grouped_conv import (
+        conv_finish_fp32_residual_applies,
+    )
 
 # MI355X, TP4 Muse Spark draft (SGLANG_ROCM_MUSE_DFLASH_DENSE): the QKV [2560, 8192], MLP down [8192, 7168] and
 # gate/up [14336, 8192] weights on the row-major split-K GEMM at the widths it is tuned for (the ROW_MAJOR table);
@@ -147,6 +154,13 @@ def _logical_linear_weight_shape(
     return (logical_numel,)
 
 
+def _sm70_linear(x: torch.Tensor, weight: torch.Tensor) -> Optional[torch.Tensor]:
+    """``x @ weight.T`` on the SM70 small-row kernels when their tables cover the shape."""
+    from sglang.kernels.ops.gemm.sm70_dense_gemv import linear, supported
+
+    return linear(x, weight) if supported(x, weight) else None
+
+
 def _project_candidate_logits(
     hidden: torch.Tensor, lm_head: nn.Module, *, num_org: int, use_quant_head: bool
 ) -> torch.Tensor:
@@ -173,6 +187,9 @@ def _project_candidate_logits(
             and weight.dtype == torch.bfloat16
         ):
             return bf16_gemm_dispatch(h, weight[:num_org], None)
+        logits = _sm70_linear(h, weight[:num_org])
+        if logits is not None:
+            return logits
         return torch.matmul(h, weight[:num_org].T)
     # A packed weight can't be row-sliced to the org vocab like the dense path,
     # and flashinfer's radix top-k only reads dense rows (a crop view would be
@@ -930,6 +947,64 @@ def _is_plain_rmsnorm(norm: RMSNorm) -> bool:
     )
 
 
+def _keeps_fp32_residual(hidden_states: torch.Tensor) -> bool:
+    """Whether the draft keeps its residual stream in fp32.
+
+    Drafts are trained in bf16, whose range their residual stream uses: the
+    Qwen4-35B-A3B DFlash2 draft passes 65,504 by its fourth layer, which turns an
+    fp16 draft (V100 has no bf16 tensor cores) into inf/NaN. In fp16 the sums, the
+    output convolutions and the norms run in fp32; GEMMs and attention see only
+    normalized fp16 activations.
+    """
+    return hidden_states.dtype == torch.float16
+
+
+def _fp32_add_rmsnorm(
+    norm: RMSNorm, x: torch.Tensor, residual: torch.Tensor, out_dtype: torch.dtype
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``norm(x + residual)`` with the sum in fp32: (normed in out_dtype, fp32 sum)."""
+    summed = x.float() + residual.float()
+    variance = summed.pow(2).mean(dim=-1, keepdim=True)
+    normed = summed * torch.rsqrt(variance + norm.variance_epsilon)
+    return (normed * norm.weight.float()).to(out_dtype), summed
+
+
+def _fp32_conv_add_rmsnorm(
+    norm: RMSNorm,
+    x: torch.Tensor,
+    residual: torch.Tensor,
+    conv: Optional[Tuple["DFlashGroupedConv", torch.Tensor]],
+    out_dtype: torch.dtype,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``_fp32_add_rmsnorm`` of ``x`` after its pending output convolution, if any; one kernel on CUDA."""
+    if conv is not None:
+        module, coefficients = conv
+        if (
+            _is_cuda
+            and type(norm) is RMSNorm
+            and norm.has_weight
+            and x.dtype == out_dtype
+            and conv_finish_fp32_residual_applies(
+                x,
+                residual,
+                block_size=module.block_size,
+                taps=module.taps,
+                num_groups=module.num_groups,
+            )
+        ):
+            return conv_finish_add_rmsnorm_fp32(
+                x,
+                coefficients,
+                module.base_kernel[1],
+                residual,
+                norm.weight,
+                norm.variance_epsilon,
+                block_size=module.block_size,
+            )
+        x = module.finish_fp32(x, coefficients)
+    return _fp32_add_rmsnorm(norm, x, residual, out_dtype)
+
+
 class DFlashGroupedConv(nn.Module):
     """Grouped dynamic depthwise K-tap convolution across one DFlash block.
 
@@ -1022,6 +1097,18 @@ class DFlashGroupedConv(nn.Module):
     def finish(self, hidden_states: torch.Tensor, coefficients) -> torch.Tensor:
         return self._convolve(hidden_states, coefficients, side=1)
 
+    def finish_fp32(self, hidden_states: torch.Tensor, coefficients) -> torch.Tensor:
+        """``finish`` computed and returned in fp32 (see _keeps_fp32_residual)."""
+        return _grouped_conv(
+            hidden_states.float(),
+            coefficients.float(),
+            self.base_kernel[1].float(),
+            self.block_size,
+            self.num_groups,
+            self.group_size,
+            self.taps,
+        )
+
     def finish_add_norm(
         self,
         hidden_states: torch.Tensor,
@@ -1102,6 +1189,18 @@ class DFlashDecoderLayer(nn.Module):
                 residual = hidden_states
             return hidden_states, residual, None
 
+        if _keeps_fp32_residual(hidden_states) or (
+            residual is not None and residual.dtype == torch.float32
+        ):
+            return self._forward_fp32_residual(
+                positions,
+                hidden_states,
+                forward_batch,
+                residual,
+                input_conv,
+                **attn_kwargs,
+            )
+
         # Pre-norm attention with fused residual+norm when possible (Qwen3-style).
         if residual is None:
             residual = hidden_states
@@ -1140,6 +1239,55 @@ class DFlashDecoderLayer(nn.Module):
         if self.mlp_conv.fused:
             return hidden_states, residual, (self.mlp_conv, mlp_kernel)
         return self.mlp_conv.finish(hidden_states, mlp_kernel), residual, None
+
+    def _forward_fp32_residual(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        residual: Optional[torch.Tensor],
+        input_conv: Optional[Tuple[DFlashGroupedConv, torch.Tensor]],
+        **attn_kwargs,
+    ):
+        """``forward`` with an fp32 residual stream (see _keeps_fp32_residual).
+
+        ``hidden_states`` may arrive in fp32 (an fp32 output convolution); the
+        sublayers run in the norm weights' dtype.
+        """
+        dtype = self.input_layernorm.weight.dtype
+        if residual is None:
+            residual = hidden_states.float()
+            hidden_states = self.input_layernorm(hidden_states.to(dtype))
+        else:
+            hidden_states, residual = _fp32_conv_add_rmsnorm(
+                self.input_layernorm, hidden_states, residual, input_conv, dtype
+            )
+
+        attention_kernel = None
+        if self.attention_conv is not None:
+            hidden_states, attention_kernel = self.attention_conv.prepare(hidden_states)
+        attn_out = self.self_attn(
+            positions=positions,
+            hidden_states=hidden_states,
+            forward_batch=forward_batch,
+            **attn_kwargs,
+        )
+        hidden_states, residual = _fp32_conv_add_rmsnorm(
+            self.post_attention_layernorm,
+            attn_out,
+            residual,
+            None if attention_kernel is None else (self.attention_conv, attention_kernel),
+            dtype,
+        )
+
+        mlp_kernel = None
+        if self.mlp_conv is not None:
+            hidden_states, mlp_kernel = self.mlp_conv.prepare(hidden_states)
+        hidden_states = self.mlp(hidden_states)
+        if mlp_kernel is not None:
+            # Applied by the next add + RMSNorm (the next layer's or the final norm).
+            return hidden_states, residual, (self.mlp_conv, mlp_kernel)
+        return hidden_states, residual, None
 
 
 class DFlashDraftModel(nn.Module):
@@ -1355,7 +1503,7 @@ class DFlashDraftModel(nn.Module):
         if self.quantizable:
             projected = self.fc(target_hidden)[0]
         elif self.fc_tp_columns is not None:
-            projected = self._gather_fc_columns(self.fc(target_hidden))
+            projected = self._gather_fc_columns(self._fc(target_hidden))
         elif (
             self.shards_context_fc
             and _muse_gfx95_like
@@ -1365,8 +1513,12 @@ class DFlashDraftModel(nn.Module):
         ):
             projected = self._project_target_hidden_tp(target_hidden)
         else:
-            projected = self.fc(target_hidden)
+            projected = self._fc(target_hidden)
         return self.hidden_norm(projected)
+
+    def _fc(self, target_hidden: torch.Tensor) -> torch.Tensor:
+        projected = _sm70_linear(target_hidden, self.fc.weight)
+        return self.fc(target_hidden) if projected is None else projected
 
     def _resolve_fc_tp_columns(self) -> Optional[Tuple[int, int]]:
         hidden_size = int(self.config.hidden_size)
@@ -1427,6 +1579,11 @@ class DFlashDraftModel(nn.Module):
                     "DFlashDraftModel requires `input_embeds` (use the target "
                     "embedding)."
                 )
+        # The target's embedding table can keep its checkpoint dtype while the
+        # engine computes in another (Qwen4 on V100: a bf16 table, fp16 weights
+        # and activations); the draft's layers take their own dtype.
+        if input_embeds.dtype != self.norm.weight.dtype:
+            input_embeds = input_embeds.to(self.norm.weight.dtype)
         hidden_states = input_embeds
         residual: Optional[torch.Tensor] = None
         attn_kwargs = {}
@@ -1450,7 +1607,15 @@ class DFlashDraftModel(nn.Module):
             )
 
         if hidden_states.numel() != 0:
-            if residual is None:
+            if residual is not None and residual.dtype == torch.float32:
+                hidden_states, _ = _fp32_conv_add_rmsnorm(
+                    self.norm,
+                    hidden_states,
+                    residual,
+                    output_conv,
+                    self.norm.weight.dtype,
+                )
+            elif residual is None:
                 hidden_states = self.norm(hidden_states)
             elif output_conv is not None:
                 conv, coefficients = output_conv

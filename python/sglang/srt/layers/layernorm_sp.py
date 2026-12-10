@@ -166,6 +166,26 @@ def shard_token_rows(tensor: torch.Tensor, *, group=None) -> torch.Tensor:
     return tensor.tensor_split(world_size, dim=0)[rank].contiguous()
 
 
+def _custom_sp_comm(group):
+    """The group's custom all-reduce when it offers the SP reduce-scatter.
+
+    That reduce-scatter sums the ranks in order in fp32 and rounds once, the
+    same bits as the matching slice of its pull all-reduce, where NCCL's ring
+    rounds to the element type after every hop. It returns False (the caller
+    falls back to the group's) when a tensor is not eligible or a CUDA graph is
+    being captured. The all-gather stays on the group's path: it only copies,
+    so the bits are the same, and NCCL is as fast at SP sizes on 4x V100.
+    """
+    ca_comm = getattr(group, "ca_comm", None)
+    if ca_comm is None or getattr(ca_comm, "disabled", True):
+        return None
+    from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+        CustomAllReduceV2,
+    )
+
+    return ca_comm if isinstance(ca_comm, CustomAllReduceV2) else None
+
+
 def all_gather_token_rows(
     local_rows: torch.Tensor, *, total_rows: Optional[int] = None, group=None
 ) -> torch.Tensor:
@@ -198,6 +218,9 @@ def reduce_scatter_token_rows(
         (padded_rows // world_size, *full_partial.shape[1:])
     )
     full_partial = full_partial.contiguous()
+    custom = _custom_sp_comm(group)
+    if custom is not None and custom.reduce_scatter(output, full_partial):
+        return output
     if hasattr(group, "reduce_scatter_tensor"):
         group.reduce_scatter_tensor(output, full_partial)
     else:
@@ -460,6 +483,4 @@ def row_parallel_gbar_matmul(linear, input_: torch.Tensor, bias) -> torch.Tensor
                 group_name=group_name,
             )
     full = linear.quant_method.apply(linear, x, bias)
-    output = full.new_empty((padded // tp_size, *full.shape[1:]))
-    get_parallel().tp_group.reduce_scatter_tensor(output, full)
-    return output
+    return reduce_scatter_token_rows(full, group=get_parallel().tp_group)

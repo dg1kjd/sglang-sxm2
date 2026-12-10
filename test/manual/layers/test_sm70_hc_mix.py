@@ -9,14 +9,24 @@ pytestmark = pytest.mark.skipif(
 
 # (hidden, low rank) of Qwen3.8 Flash Next and Qwen4-35B-A3B.
 SHAPES = [(2560, 320), (2048, 256)]
+# 8, 12 and 16 rows run on tensor cores, for Qwen4 only.
+ROWS = [1, 2, 4, 8, 12, 16]
+
+
+def _skip_unsupported(rows, hidden):
+    from sglang.kernels.ops.elementwise.sm70_hc_mix import MMA_ROWS_BY_WIDTH
+
+    if rows > 4 and rows not in MMA_ROWS_BY_WIDTH.get(4 * hidden, ()):
+        pytest.skip("no native kernel at this row count for this shape")
 
 
 @pytest.mark.parametrize("hidden,lowrank", SHAPES)
 @pytest.mark.parametrize("seed", [1, 2, 3])
-@pytest.mark.parametrize("rows", [1, 2, 4])
+@pytest.mark.parametrize("rows", ROWS)
 def test_native_hc_mix_matches_fp32_reference(seed, rows, hidden, lowrank):
     from sglang.kernels.ops.elementwise.sm70_hc_mix import hc_down, hc_up
 
+    _skip_unsupported(rows, hidden)
     torch.manual_seed(seed)
     width = 4 * hidden
     x = torch.randn(rows, width, device="cuda", dtype=torch.float16)
@@ -33,18 +43,22 @@ def test_native_hc_mix_matches_fp32_reference(seed, rows, hidden, lowrank):
     torch.testing.assert_close(output, expected, rtol=0.001, atol=0.0002)
 
     # Replays use the current stream and fresh inputs, without stale scratch.
+    # A captured site brings its own tickets (made before the capture).
+    from sglang.kernels.ops.elementwise.sm70_hc_mix import new_mma_tickets
+
+    tickets = new_mma_tickets(x.device)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = hc_up(hc_down(x, down_weight), x, up_weight)
+        captured = hc_up(hc_down(x, down_weight, tickets=tickets), x, up_weight)
     for _ in range(3):
         x.mul_(0.5)
         graph.replay()
-        eager = hc_up(hc_down(x, down_weight), x, up_weight)
+        eager = hc_up(hc_down(x, down_weight, tickets=tickets), x, up_weight)
         torch.testing.assert_close(captured, eager, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("hidden,lowrank", SHAPES)
-@pytest.mark.parametrize("rows", [1, 2, 4])
+@pytest.mark.parametrize("rows", ROWS)
 def test_gate_combine_matches_generic_combine_bitwise(rows, hidden, lowrank):
     """The gate dots computed in the mix must add up in hc_combine's order."""
     from sglang.kernels.ops.elementwise.hc_combine import hc_combine

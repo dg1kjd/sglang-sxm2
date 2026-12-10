@@ -224,6 +224,21 @@ class TestLayerNormSPValidation(CustomTestCase):
             }
         )
 
+    def test_qwen4_exp_accepts_tp_sharded_experts_and_its_mtp(self):
+        # ep_size 1: the experts run on all token rows (run_replicated_token_rows);
+        # EAGLE: both Qwen4Exp wrappers gather the HC streams the draft reads;
+        # DFLASH: the VL wrapper gathers the captured layers the draft reads.
+        qwen4 = {**self.VALID, "architecture": "Qwen4ExpForCausalLM", "tp_size": 4}
+        validate_layernorm_sp(**{**qwen4, "ep_size": 1})
+        validate_layernorm_sp(**{**qwen4, "ep_size": 1, "speculative_algorithm": "EAGLE"})
+        validate_layernorm_sp(
+            **{**qwen4, "ep_size": 1, "speculative_algorithm": "DFLASH"}
+        )
+        with self.assertRaisesRegex(ValueError, "speculative"):
+            validate_layernorm_sp(
+                **{**qwen4, "ep_size": 4, "speculative_algorithm": "EAGLE3"}
+            )
+
     def test_qwen4_exp_requires_ep_equal_tp(self):
         with self.assertRaisesRegex(ValueError, "ep_size == tp_size"):
             validate_layernorm_sp(
@@ -324,6 +339,68 @@ class TestReplicatedTokenRows(CustomTestCase):
         )
         torch.testing.assert_close(output, torch.tensor([[11.0], [12.0]]))
         group.reduce_scatter_tensor.assert_not_called()
+
+
+class TestCustomSpReduceScatter(CustomTestCase):
+    """A group whose custom all-reduce offers the SP reduce-scatter uses it for the
+    token-row reduce-scatter, and the group's own when it declines; the
+    all-gather always stays on the group's path."""
+
+    @staticmethod
+    def _group(*, handled, disabled=False):
+        from sglang.srt.distributed.device_communicators.custom_all_reduce_v2 import (
+            CustomAllReduceV2,
+        )
+
+        def reduce_scatter(output, full_partial):
+            output.copy_(full_partial.tensor_split(2, dim=0)[1] * 2)
+
+        def custom_reduce_scatter(output, full_partial):
+            if handled:
+                reduce_scatter(output, full_partial)
+            return handled
+
+        ca_comm = MagicMock(spec=CustomAllReduceV2)
+        ca_comm.disabled = disabled
+        ca_comm.reduce_scatter.side_effect = custom_reduce_scatter
+        return SimpleNamespace(
+            world_size=2,
+            rank_in_group=1,
+            ca_comm=ca_comm,
+            all_gather_into_tensor=MagicMock(
+                side_effect=lambda output, local: output.copy_(torch.cat([local, local]))
+            ),
+            reduce_scatter_tensor=MagicMock(side_effect=reduce_scatter),
+        )
+
+    def _run(self, group):
+        output = layernorm_sp.run_replicated_token_rows(
+            torch.tensor([[1.0], [2.0]]),
+            lambda full_rows: full_rows + 10,
+            output_is_tp_partial=True,
+            group=group,
+        )
+        torch.testing.assert_close(output, torch.tensor([[22.0], [24.0]]))
+        group.all_gather_into_tensor.assert_called_once()
+        group.ca_comm.all_gather.assert_not_called()
+
+    def test_custom_reduce_scatter_replaces_the_group_one(self):
+        group = self._group(handled=True)
+        self._run(group)
+        group.ca_comm.reduce_scatter.assert_called_once()
+        group.reduce_scatter_tensor.assert_not_called()
+
+    def test_declined_reduce_scatter_falls_back_to_the_group(self):
+        group = self._group(handled=False)
+        self._run(group)
+        group.ca_comm.reduce_scatter.assert_called_once()
+        group.reduce_scatter_tensor.assert_called_once()
+
+    def test_a_disabled_custom_all_reduce_is_not_asked(self):
+        group = self._group(handled=True, disabled=True)
+        self._run(group)
+        group.ca_comm.reduce_scatter.assert_not_called()
+        group.reduce_scatter_tensor.assert_called_once()
 
 
 class TestSpRegionSteps(CustomTestCase):

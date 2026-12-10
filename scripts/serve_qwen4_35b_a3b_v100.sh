@@ -11,18 +11,24 @@
 # Usage (from the repo root):
 #   bash scripts/serve_qwen4_35b_a3b_v100.sh           # target-only
 #   bash scripts/serve_qwen4_35b_a3b_v100.sh mtp       # + built-in MTP-3/4
+#   bash scripts/serve_qwen4_35b_a3b_v100.sh dflash    # + DFlash2 draft, 8-token blocks (recommended for NVFP4)
 #
 # Env overrides:
 #   QWEN4_MODEL=/path/to/Qwen4-35B-A3B   (required; a ModelOpt NVFP4 export works too)
 #   SGLANG_V100_VENV=/path/to/venv       (default: $HOME/sglang-v100-venv)
 #   QWEN4_GPUS=0,1,2,3                   (one 4-GPU NVLink domain)
 #   SGLANG_V100_HOST=0.0.0.0 / SGLANG_V100_PORT=11435
-#   QWEN4_MEM_FRACTION=0.93, QWEN4_HICACHE_RATIO=1.2, QWEN4_EXTRA_ARGS=
+#   QWEN4_MEM_FRACTION (0.89 with prefill graphs, else 0.93), QWEN4_HICACHE_RATIO=1.2, QWEN4_EXTRA_ARGS=
+#   QWEN4_PREFILL_GRAPHS=1/0             (default 1 for NVFP4 exports, 0 for BF16)
+#   QWEN4_MAMBA_SLOTS=64/20              (recurrent-state slots on the GPU; 64 for NVFP4 exports, 20 for BF16)
+#   QWEN4_SP=1/0                         (prefill sequence parallelism; default 1 for NVFP4 exports)
 #   QWEN4_VISION=1                       (0 serves text only)
+#   QWEN4_DFLASH_MODEL=/path/to/Qwen4-35B-A3B-Dflash2  (dflash mode; default: next to QWEN4_MODEL)
+#   QWEN4_DFLASH_BLOCK=8                 (dflash mode: tokens verified per step, 2-8)
 set -euo pipefail
 
 MODE="${1:-target}"
-case "$MODE" in target|mtp) ;; *) echo "mode must be 'target' or 'mtp'" >&2; exit 1;; esac
+case "$MODE" in target|mtp|dflash) ;; *) echo "mode must be 'target', 'mtp' or 'dflash'" >&2; exit 1;; esac
 
 # Override with SGLANG_V100_VENV; defaults to a sibling venv or an already
 # activated environment.
@@ -40,6 +46,13 @@ if [[ ! -e "$MODEL" && "${SGLANG_V100_FETCH_WEIGHTS:-0}" == 1 ]]; then
 fi
 [[ -f "$MODEL/config.json" ]] || { echo "no config.json at $MODEL" >&2; exit 1; }
 [[ -f "$MODEL/tokenizer-compat/tokenizer.json" ]] || { echo "no tokenizer-compat/ at $MODEL" >&2; exit 1; }
+if [[ "$MODE" == dflash ]]; then
+  DFLASH_MODEL="${QWEN4_DFLASH_MODEL:-$(dirname "$MODEL")/Qwen4-35B-A3B-Dflash2}"
+  if [[ ! -e "$DFLASH_MODEL" && "${SGLANG_V100_FETCH_WEIGHTS:-0}" == 1 ]]; then
+    "$VENV/bin/python" -I "$REPO/scripts/fetch_weights_v100.py" qwen4-dflash2 "$DFLASH_MODEL"
+  fi
+  [[ -f "$DFLASH_MODEL/config.json" ]] || { echo "no DFlash2 draft at $DFLASH_MODEL; set QWEN4_DFLASH_MODEL" >&2; exit 1; }
+fi
 
 export CUDA_VISIBLE_DEVICES="${QWEN4_GPUS:-0,1,2,3}"
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
@@ -68,7 +81,9 @@ export TORCH_CUDA_ARCH_LIST=7.0
 export FLASHINFER_DISABLE_VERSION_CHECK=1
 # NCCL_P2P_LEVEL stays unset: NCCL picks NVLink where it exists and PCIe P2P
 # behind a PCIe switch; forcing NVL routes PCIe-only cards through host memory.
-export SGLANG_CUSTOM_ALLREDUCE_ALGO=1stage
+# SGLANG_CUSTOM_ALLREDUCE_ALGO stays unset (TP4 inside one NVLink quad): the default picks
+# 2-shot for 1-16 MB messages, ~5% faster prefill than 1stage at 4096-token chunks and
+# bit-identical (both sum the ranks in the same order); decode messages stay 1-shot.
 # 4x V100 PCIe-only (no NVLink, P2P via one PLX): SGLANG_CUSTOM_AR_ALLOW_PCIE=1
 # (default off; one-shot push, 128 KiB cap). Do not set it on an NVLink mesh.
 export SGLANG_MAMBA_CONV_DTYPE=float16
@@ -120,9 +135,46 @@ export SGLANG_HICACHE_FILE_BACKEND_MIN_FREE_SPACE="${SGLANG_HICACHE_FILE_BACKEND
 # experts run on the Volta NVFP4 MoE kernels, and MXFP8 dense layers (where the
 # export has them) stay 8-bit on the SM70 tensor-core kernel.
 quant_args=()
+_prefill_graphs_default=0
+_mamba_slots_default=20
 if [[ -f "$MODEL/hf_quant_config.json" ]]; then
   quant_args=(--quantization modelopt_fp4)
   export SGLANG_DSV41_MXFP8_W8A16="${SGLANG_DSV41_MXFP8_W8A16:-1}"
+  _prefill_graphs_default=1
+  _mamba_slots_default=64
+fi
+
+# Prefill CUDA graphs (breakable) for passes up to 1024 tokens, QWEN4_PREFILL_GRAPHS=1/0.
+# An eager prefill step spends ~270 ms of CPU issuing its kernels whatever its size, so a
+# tool-call turn of a few hundred new tokens is CPU-bound; as a graph replay, a 170-token
+# turn on an 8k prefix takes 0.11 s instead of 0.30 s (370 tokens: 0.15 instead of 0.30).
+# Larger passes stay eager: from ~1.5k new tokens the GPU is the limit and graphs up to
+# 2048 measured no faster. The graphs hold ~1.6 GB per rank and the eager 4096-token
+# chunks keep their headroom, hence the lower memory fraction: the NVFP4 mtp KV pool goes
+# from 1,914,368 to 1,802,944 tokens. Default on for NVFP4 exports; BF16 stays eager,
+# because its pool is already below 1M tokens.
+if [[ "${QWEN4_PREFILL_GRAPHS:-$_prefill_graphs_default}" == 1 ]]; then
+  prefill_graph_args=(--cuda-graph-backend-prefill breakable --cuda-graph-max-bs-prefill 1024)
+  _mem_fraction_default=0.89
+else
+  prefill_graph_args=(--disable-prefill-cuda-graph)
+  _mem_fraction_default=0.93
+fi
+
+# Sequence parallelism for prefill passes over 1024 tokens, QWEN4_SP=1/0: between the
+# row-parallel and column-parallel layers each GPU keeps a quarter of the token rows, so
+# norms, hyper-connections and the other per-token work run on a quarter of the prompt.
+# The sum across GPUs is a reduce-scatter on the custom all-reduce's kernels (fp32 sum
+# in rank order, rounded once: the same bits as its all-reduce; NCCL's ring would round
+# to fp16 after every hop). 8.1k prompt 0.94 -> 0.79 s, 33.5k 4.28 -> 3.69 s, a 2.4k
+# tool turn 0.37 -> 0.33 s; decode unchanged. 1024 is the largest prefill graph, so
+# smaller passes keep their graphs and never run SP. Greedy text differs from QWEN4_SP=0
+# (other row counts in the HC GEMMs, so other rounding at the same precision).
+# Default on for NVFP4 exports; BF16 not measured yet.
+if [[ "${QWEN4_SP:-$_prefill_graphs_default}" == 1 ]]; then
+  sp_args=(--enable-layernorm-sp --layernorm-sp-min-tokens 1024)
+else
+  sp_args=()
 fi
 
 SERVED_NAME=qwen4-35b-a3b
@@ -173,10 +225,16 @@ args=(
   --dp-size 1
   --host "${SGLANG_V100_HOST:-0.0.0.0}"
   --port "${SGLANG_V100_PORT:-11435}"
-  --mem-fraction-static "${QWEN4_MEM_FRACTION:-0.93}"
+  --mem-fraction-static "${QWEN4_MEM_FRACTION:-$_mem_fraction_default}"
   --context-length 1048576
   --max-running-requests 3
-  --max-mamba-cache-size 20
+  # Recurrent-state slots: 64 for NVFP4 exports (~8 MB each per rank, -30k KV tokens vs
+  # 20). Every finished request leaves a state checkpoint; once the slots are full, each
+  # new request first evicts the oldest branch and, under write_back, waits for its host
+  # copy (a 2k-token branch added 20-40 ms to a 0.12 s tool turn, a 33k one ~150 ms).
+  # Claude Code's subagents and side requests filled 20 slots in normal use. BF16 keeps
+  # 20: its mtp pool is already below 1M tokens, so the slots would cost it context.
+  --max-mamba-cache-size "${QWEN4_MAMBA_SLOTS:-$_mamba_slots_default}"
   --chunked-prefill-size 4096
   --max-prefill-tokens 4096
   --enable-hierarchical-cache
@@ -190,7 +248,8 @@ args=(
   --sleep-on-idle
   --cuda-graph-max-bs-decode 3
   --cuda-graph-bs-decode 1 2 3
-  --disable-prefill-cuda-graph
+  "${prefill_graph_args[@]}"
+  "${sp_args[@]}"
   --mamba-radix-cache-strategy extra_buffer
   --mamba-full-memory-ratio 0.2
   --enable-cache-report
@@ -206,6 +265,23 @@ if [[ "$MODE" == mtp ]]; then
     --speculative-num-steps 3
     --speculative-eagle-topk 1
     --speculative-num-draft-tokens 4
+  )
+elif [[ "$MODE" == dflash ]]; then
+  # DFlash2 draft: 5 layers over the target's hidden states, all proposals of a block in
+  # one pass. Its layers are causal, so a shorter block verifies the first proposals of the
+  # trained 8-token block. 8 tokens per step (the trained block) on the Volta 8-16 row
+  # kernels (small GEMM, NVFP4 MoE, HC mix): NVFP4 12.4 ms per step, 3.07 tokens per step on
+  # a mixed prompt set (MTP 11.8 ms, 2.35); QWEN4_DFLASH_BLOCK=4: 10.65 ms, 2.54. Its window
+  # layers run on the Triton backend's split-KV verify kernel. The draft keeps its own KV
+  # next to the target's (5 layers, 2.5 KB per token per GPU): NVFP4 pool 1,559,360 tokens
+  # (mtp 1,772,672).
+  args+=(
+    --speculative-algorithm DFLASH
+    --speculative-draft-model-path "$DFLASH_MODEL"
+    --speculative-dflash-block-size "${QWEN4_DFLASH_BLOCK:-8}"
+    --speculative-use-block-verification
+    --speculative-draft-attention-backend triton
+    --speculative-draft-window-size 2048
   )
 fi
 

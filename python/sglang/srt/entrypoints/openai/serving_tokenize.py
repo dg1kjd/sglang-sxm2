@@ -121,16 +121,16 @@ class OpenAIServingTokenize(OpenAIServingBase):
 
         prompt_ids = processed_messages.prompt_ids
         if isinstance(prompt_ids, list) and (
-            prompt_ids or not processed_messages.prompt
+            prompt_ids or not processed_messages.prompt_text()
         ):
             return prompt_ids
         if isinstance(prompt_ids, str):
             return self.tokenizer_manager.tokenizer.encode(
                 prompt_ids, add_special_tokens=False
             )
-        if processed_messages.prompt:
+        if processed_messages.prompt_text():
             return self.tokenizer_manager.tokenizer.encode(
-                processed_messages.prompt, add_special_tokens=False
+                processed_messages.prompt_text(), add_special_tokens=False
             )
 
         raise ValueError("Failed to render chat messages into token ids.")

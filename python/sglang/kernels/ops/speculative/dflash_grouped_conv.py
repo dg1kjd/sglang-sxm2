@@ -10,7 +10,8 @@ side 1 the output).
 * ``conv_finish_add_rmsnorm`` convolves the sublayer output, adds the residual and applies the next RMSNorm.
 
 Products and sums run in FP32 and round once, as the inductor-compiled reference does; the convolution output is
-rounded to BF16 before the residual add, where the reference materializes it.
+rounded to BF16 before the residual add, where the reference materializes it. An FP16 draft keeps its residual
+stream in FP32 (``models/dflash.py`` ``_keeps_fp32_residual``): there the convolution output is added unrounded.
 """
 
 import torch
@@ -79,6 +80,7 @@ def _conv_finish_add_rmsnorm_kernel(
     G: tl.constexpr,
     GS: tl.constexpr,
     TAPS: tl.constexpr,
+    ROUND_CONV: tl.constexpr,
 ):
     t = tl.program_id(0)
     g = tl.arange(0, G)
@@ -90,7 +92,9 @@ def _conv_finish_add_rmsnorm_kernel(
         coef = tl.load(BASE + j * H + c).to(tl.float32) + d[:, None]
         x = tl.load(X + (t - j) * H + c, mask=(pos >= j) & (c >= 0), other=0.0)
         acc += coef * x.to(tl.float32)
-    s = acc.to(tl.bfloat16).to(tl.float32) + tl.load(R + t * H + c).to(tl.float32)
+    if ROUND_CONV:
+        acc = acc.to(tl.bfloat16).to(tl.float32)
+    s = acc + tl.load(R + t * H + c).to(tl.float32)
     tl.store(RO + t * H + c, s.to(RO.dtype.element_ty))
     rstd = tl.rsqrt(tl.sum(tl.sum(s * s, axis=1), axis=0) / H + eps)
     w = tl.load(W + c).to(tl.float32)
@@ -152,7 +156,8 @@ def conv_finish_add_rmsnorm(
     """``RMSNorm(conv(hidden_states) + residual)`` and the new residual, both BF16 ``[M, H]``.
 
     ``deltas [M, taps, G]`` are the side-1 deltas (any strides with a unit group stride); ``base`` is the side-1
-    base kernel ``[taps, H]``.
+    base kernel ``[taps, H]``. With an FP32 ``residual`` (an FP16 draft), the new residual stays FP32, the
+    normalized output takes the dtype of ``hidden_states`` and the convolution output is not rounded.
     """
     m, h = hidden_states.shape
     taps, num_groups = deltas.shape[1:]
@@ -174,6 +179,7 @@ def conv_finish_add_rmsnorm(
         num_groups,
         h // num_groups,
         taps,
+        residual.dtype != torch.float32,
         num_warps=8,
     )
     return out, residual_out
@@ -189,6 +195,32 @@ def conv_applies(
         hidden_states.dim() == 2
         and hidden_states.is_contiguous()
         and hidden_states.dtype == torch.bfloat16
+        and num_groups * group_size == h
+        and num_groups & (num_groups - 1) == 0
+        and group_size & (group_size - 1) == 0
+        and 1 <= taps <= block_size
+    )
+
+
+def conv_finish_fp32_residual_applies(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    *,
+    block_size: int,
+    taps: int,
+    num_groups: int,
+) -> bool:
+    """Whether ``conv_finish_add_rmsnorm`` covers an FP16 draft's output convolution into an FP32 residual."""
+    h = hidden_states.shape[-1]
+    group_size = h // num_groups
+    return (
+        hidden_states.is_cuda
+        and hidden_states.dim() == 2
+        and hidden_states.is_contiguous()
+        and hidden_states.dtype == torch.float16
+        and residual.dtype == torch.float32
+        and residual.is_contiguous()
+        and residual.shape == hidden_states.shape
         and num_groups * group_size == h
         and num_groups & (num_groups - 1) == 0
         and group_size & (group_size - 1) == 0

@@ -184,7 +184,8 @@ def validate_layernorm_sp(
             "shard across a single TP rank."
         )
     if architecture and architecture.startswith("Qwen4Exp"):
-        if ep_size != tp_size:
+        # TP-sharded experts (ep_size 1) gather all rows through run_replicated_token_rows.
+        if ep_size != tp_size and ep_size != 1:
             raise ValueError(
                 "--enable-layernorm-sp requires ep_size == tp_size for Qwen4Exp; "
                 f"got ep_size={ep_size}, tp_size={tp_size}."
@@ -248,11 +249,19 @@ def validate_layernorm_sp(
     ) or (
         architecture in KIMI_K3_SP_ARCHITECTURES
         and speculative_algorithm in ("DFLASH", "DSPARK")
+    ) or (
+        # Qwen4Exp MTP reads the HC streams, which both model wrappers gather at
+        # exit; its DFLASH draft reads the captured layers, which the VL wrapper
+        # gathers at exit.
+        architecture is not None
+        and architecture.startswith("Qwen4Exp")
+        and speculative_algorithm in ("EAGLE", "DFLASH")
     )
     if speculative_algorithm is not None and not gathers_aux_hidden_states:
         raise ValueError(
             "--enable-layernorm-sp supports speculative decoding only with "
-            "Muse Spark DFLASH and Kimi-K3 DFLASH / DSPARK: other "
+            "Muse Spark DFLASH, Kimi-K3 DFLASH / DSPARK and Qwen4Exp MTP / "
+            "DFLASH: other "
             "models/algorithms do not gather the sequence-sharded auxiliary "
             "hidden states."
         )

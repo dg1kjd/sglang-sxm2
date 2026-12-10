@@ -157,6 +157,17 @@ class GatedResidual(nn.Module):
                 and lowrank % 8 == 0
             )
             self._mix_up_weight_padded = None
+            # Counters of the SM70 tensor-core down kernel for this site, made
+            # here so that no graph capture allocates them. Non-persistent: not
+            # in the checkpoint, but they follow the module's device.
+            if torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 7:
+                from sglang.kernels.ops.elementwise.sm70_hc_mix import new_mma_tickets
+
+                self.register_buffer(
+                    "_sm70_mix_tickets", new_mma_tickets("cpu"), persistent=False
+                )
+            else:
+                self._sm70_mix_tickets = None
             # Resolved on the first mix(), once the weights are final.
             self._mix_flydsl_ok = None
             self._mix_flydsl_weights = None
@@ -200,6 +211,8 @@ class GatedResidual(nn.Module):
                 and torch.cuda.get_device_capability()[0] == 10
             ):
                 # Create before graph capture; all layers on a device share it.
+                # The SM70 mix tickets above assume a site's launches stay in
+                # stream order: never run one site's mix on two streams at once.
                 self._gate_stream = _hc_gate_stream(torch.cuda.current_device())
 
         def _mix_compute(
@@ -296,8 +309,15 @@ class GatedResidual(nn.Module):
             from sglang.kernels.ops.elementwise.sm70_hc_mix import (
                 gate_supported,
                 hc_down_with_gate,
+                new_mma_tickets,
             )
 
+            tickets = self._sm70_mix_tickets
+            if tickets is not None and tickets.device != hyper_input_normed.device:
+                # Built on the host; moved by the first (eager warmup) call.
+                # new_mma_tickets refuses to allocate inside a graph capture.
+                tickets = new_mma_tickets(hyper_input_normed.device)
+                self._sm70_mix_tickets = tickets
             if self._sm70_gate_ok and gate_supported(
                 hyper_input_normed, self.block_inject_weight.weight
             ):
@@ -305,12 +325,16 @@ class GatedResidual(nn.Module):
                     hyper_input_normed,
                     self.input_mix_weight_down.weight,
                     self.block_inject_weight.weight,
+                    prefetch=self.input_mix_weight_up.weight,
+                    tickets=tickets,
                 )
             else:
                 activated_mix_weight_down_out = sm70_hc_down_gemv_silu(
                     hyper_input_normed,
                     self.input_mix_weight_down.weight,
                     self.hc_count,
+                    w_up=self.input_mix_weight_up.weight,
+                    tickets=tickets,
                 )
             mixed_input = sm70_hc_up_gemv_reduce(
                 activated_mix_weight_down_out,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import functools
 import json
 import logging
 import time
@@ -607,9 +608,8 @@ class OpenAIServingChat(OpenAIServingBase):
         self._template_reads_reasoning_content = (
             self._chat_template_reads_reasoning_content()
         )
-        self._chat_template_cache: OrderedDict[bytes, tuple[tuple[int, ...], str]] = (
-            OrderedDict()
-        )
+        # Entry: [prompt ids, decoded prompt text or None until first needed].
+        self._chat_template_cache: OrderedDict[bytes, list] = OrderedDict()
         self._doc_splitter = ChatDocSplitter.for_model(
             self, handle_window=super().handle_request
         )
@@ -1316,7 +1316,7 @@ class OpenAIServingChat(OpenAIServingBase):
             and not chat_encoding.spec_renders_prompt_ids(self.chat_encoding_spec)
             and not prefers_prompt_ids
         ):
-            return "text", processed_messages.prompt
+            return "text", processed_messages.prompt_text()
         if isinstance(processed_messages.prompt_ids, str):
             return "text", processed_messages.prompt_ids
         return "input_ids", processed_messages.prompt_ids
@@ -2115,7 +2115,7 @@ class OpenAIServingChat(OpenAIServingBase):
         """Apply Jinja chat template"""
         prompt = ""
         prompt_ids = []
-        decoded_prompt = None
+        prompt_decoder = None
         openai_compatible_messages = []
         image_data = []
         video_data = []
@@ -2303,7 +2303,7 @@ class OpenAIServingChat(OpenAIServingBase):
                 else {}
             )
             try:
-                prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                prompt_ids, prompt_decoder = self._render_and_encode_chat_template(
                     openai_compatible_messages,
                     tools=tools,
                     template_kwargs=extra_template_kwargs,
@@ -2320,7 +2320,7 @@ class OpenAIServingChat(OpenAIServingBase):
                     else None
                 )
                 try:
-                    prompt_ids, decoded_prompt = self._render_and_encode_chat_template(
+                    prompt_ids, prompt_decoder = self._render_and_encode_chat_template(
                         openai_compatible_messages,
                         tools=tools,
                         template_kwargs=extra_template_kwargs,
@@ -2340,13 +2340,11 @@ class OpenAIServingChat(OpenAIServingBase):
                     prompt_ids, assistant_prefix
                 )
                 # The cached decode corresponds to prompt_ids before the prefix.
-                decoded_prompt = None
+                prompt_decoder = None
 
-            if is_multimodal:
-                prompt = (
-                    decoded_prompt
-                    if decoded_prompt is not None
-                    else self.tokenizer_manager.tokenizer.decode(prompt_ids)
+            if is_multimodal and prompt_decoder is None:
+                prompt_decoder = functools.partial(
+                    self.tokenizer_manager.tokenizer.decode, prompt_ids
                 )
 
         stop = request.stop
@@ -2362,6 +2360,7 @@ class OpenAIServingChat(OpenAIServingBase):
             audio_data=audio_data,
             modalities=modalities,
             stop=stop,
+            prompt_decoder=prompt_decoder if is_multimodal else None,
         )
 
     def _encode_prompt_text(
@@ -2384,7 +2383,13 @@ class OpenAIServingChat(OpenAIServingBase):
         encode_kwargs: Dict[str, Any],
         use_cache: bool,
         add_generation_prompt: bool = True,
-    ) -> tuple[List[int], Optional[str]]:
+    ) -> tuple[List[int], Optional[Callable[[], str]]]:
+        """Render and encode the conversation. With ``use_cache`` (multimodal
+        models), also return a function that decodes the ids back to the prompt
+        text on first use and keeps it in the cache entry: only a request sent to
+        the engine as text needs it, and a text-only agent turn goes as ids, where
+        decoding a 100k-token conversation would cost tens of ms on every turn.
+        """
         cache_key = None
         if use_cache:
             try:
@@ -2410,8 +2415,7 @@ class OpenAIServingChat(OpenAIServingBase):
             cached = self._chat_template_cache.get(cache_key)
             if cached is not None:
                 self._chat_template_cache.move_to_end(cache_key)
-                prompt_ids, decoded_prompt = cached
-                return list(prompt_ids), decoded_prompt
+                return list(cached[0]), self._cached_prompt_decoder(cached)
 
         if self._prompt_text_round_trip_is_lossy:
             # Re-encoding rendered text would drop the template's control tokens.
@@ -2448,18 +2452,23 @@ class OpenAIServingChat(OpenAIServingBase):
                     **template_kwargs,
                 )
                 prompt_ids = self._encode_prompt_text(rendered_prompt, encode_kwargs)
-        decoded_prompt = (
-            self.tokenizer_manager.tokenizer.decode(prompt_ids)
-            if cache_key is not None
-            else None
-        )
+        if cache_key is None:
+            return prompt_ids, None
+        entry = [tuple(prompt_ids), None]
+        self._chat_template_cache[cache_key] = entry
+        if len(self._chat_template_cache) > _CHAT_TEMPLATE_CACHE_MAX_SIZE:
+            self._chat_template_cache.popitem(last=False)
+        return prompt_ids, self._cached_prompt_decoder(entry)
 
-        if cache_key is not None:
-            self._chat_template_cache[cache_key] = (tuple(prompt_ids), decoded_prompt)
-            if len(self._chat_template_cache) > _CHAT_TEMPLATE_CACHE_MAX_SIZE:
-                self._chat_template_cache.popitem(last=False)
+    def _cached_prompt_decoder(self, entry: list) -> Callable[[], str]:
+        """Decode a template cache entry's ids on first use; keep the text in it."""
 
-        return prompt_ids, decoded_prompt
+        def decode() -> str:
+            if entry[1] is None:
+                entry[1] = self.tokenizer_manager.tokenizer.decode(list(entry[0]))
+            return entry[1]
+
+        return decode
 
     def _apply_conversation_template(
         self,

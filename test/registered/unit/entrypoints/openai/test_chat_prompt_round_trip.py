@@ -9,6 +9,7 @@ detects such a tokenizer and the prompt dispatch that reacts to it.
 import unittest
 from types import SimpleNamespace
 
+from sglang.srt.entrypoints.openai.protocol import MessageProcessingResult
 from sglang.srt.entrypoints.openai.serving_chat import OpenAIServingChat
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -46,12 +47,14 @@ def _server(tokenizer, auto_adds_specials=False):
 
 
 def _messages(prompt_ids, prompt="rendered", **media):
-    return SimpleNamespace(
+    return MessageProcessingResult(
         prompt=prompt,
         prompt_ids=prompt_ids,
         image_data=media.get("image_data"),
         video_data=media.get("video_data"),
         audio_data=media.get("audio_data"),
+        modalities=[],
+        stop=[],
     )
 
 
