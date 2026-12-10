@@ -1,6 +1,6 @@
-# Qwen4-35B-A3B on 4× V100 (day-0)
+# Qwen4-35B-A3B on 4× V100
 
-Day-0 support for Qwen's official checkpoint, served unquantized: the BF16 weights run in fp16 on four V100s with the model's full 1,048,576-token context. Image and video input included. local-inference-lab's NVFP4 export runs too, with the full 1M context: ~250 tok/s with MTP, and ~510 tok/s on code (~250 on mixed text) with RadixArk's DFlash2 draft (`dflash` mode, recommended for NVFP4).
+Qwen's official checkpoint, served unquantized: the BF16 weights run in fp16 on four V100s with the model's full 1,048,576-token context. Image and video input included. local-inference-lab's NVFP4 export runs too, with the full 1M context: ~250 tok/s with MTP, and ~510 tok/s on code (~250 on mixed text) with RadixArk's DFlash2 draft (`dflash` mode, recommended for NVFP4).
 
 ## Get the model
 
@@ -70,7 +70,7 @@ Tool calls stream as `tool_calls` (OpenAI) and `tool_use` blocks (Anthropic), pa
 
 ## Measured performance
 
-2026-12-04 (decode, accuracy, images) and 2026-12-09 (KV pool, prompt processing, host memory),
+2026-12-04 (decode, accuracy, images), 2026-12-09 (KV pool, host memory) and 2026-12-10 (`dflash`, prompt and turn times),
 `scripts/serve_qwen4_35b_a3b_v100.sh`: 4× V100-SXM2-32GB, NVLink, TP=4, defaults. NVFP4 is
 `local-inference-lab/Qwen4-35B-A3B-NVFP4` (revision 42496ec4a7), a ModelOpt export (NVFP4 experts, MXFP8 attention and GDN projections, FP8 PLE); the script
 detects it from `hf_quant_config.json`.
@@ -102,21 +102,31 @@ takes the slower general paths.
 every token outside the GPU's share (three in four at TP4), and those reads queued on the host. Every mode gains
 about 1.6% (NVFP4 `mtp` 11.97 -> 11.78 ms per step); outputs are unchanged.
 
-**Volta kernels for Qwen4's sizes.** The first day-0 build ran Qwen4 on generic paths wherever our hand-written
+**Volta kernels for Qwen4's sizes.** The first build ran Qwen4 on generic paths wherever our hand-written
 Volta kernels were built for Qwen3.8-Flash-Next's sizes: the NVFP4 expert decode, the hyper-connection mix and
 combine, the 4-head attention merge, the small fp16 projections, and the K/V FP4 rounding (about 50 small torch
 kernels per attention call). With those kernels, an NVFP4 MTP step takes 11.9 ms instead of 19.3 ms (eight mixed
 prompts). Qwen3.8-Flash-Next is unchanged by this work (same repeat-check outputs, same speed).
 
-**Time to first token** (new prompt, nothing cached, `mtp`): NVFP4 1k tokens 0.24 s, 15.5k 1.35 s, 62k 5.8 s (about
-11,000 tokens/s), 1.03M tokens 130 s. BF16 1k 0.19 s, 15.5k 1.7 s, 62k 6.7 s (about 9,300 tokens/s), 874k 122 s.
+**Time to first token** (new prompt, nothing cached): NVFP4 `dflash` 1k tokens 0.22 s, 15.5k 1.40 s, 62k 5.70 s (about
+11,000 tokens/s), 1.0M tokens 120 s. BF16 `mtp` 1k 0.19 s, 15.5k 1.7 s, 62k 6.7 s (about 9,300 tokens/s), 874k 122 s.
 Up to 128k tokens, the sparse attention layers use a Volta kernel that serves 16 neighbouring query rows at once
 (`SGLANG_OPT_SM70_QSA_GROUPED_PREFILL=0` goes back to one row at a time); NVFP4 adds prefill CUDA graphs and
 sequence parallelism (recipe below).
 
-**Claude Code tool turns** (NVFP4 `mtp`; the conversation is cached and only the new tool call and its result are
-processed; time to the first token): at 8k context 0.11 s for ~170 new tokens, 0.18 s for ~850, 0.27 s for ~2.4k
-(0.27-0.50 s before the prefill work); 0.18 s at 100k context.
+**Agent turns** (NVFP4 `dflash`): an agent session through the chat API, with source code as the first message, then
+three turns that each add a tool call and its result (~500-850 new tokens). The conversation stays cached, so a turn
+processes only the new tokens. Time to the first token:
+
+| context | cold first turn | tool turns 1 / 2 / 3 |
+|---|---:|---:|
+| 32k tokens | 2.9-3.9 s | 0.17 / 0.16 / 0.12 s |
+| 128k tokens | 12.0-12.9 s | 0.21 / 0.19 / 0.16 s |
+| 190k tokens | 19.1-19.4 s | 0.23 / 0.20 / 0.17 s |
+| 1.0M tokens | 120 s | 0.46 / 0.42 / 0.36 s |
+
+Short tool results on an 8k conversation: 0.11 s for ~170 new tokens, 0.17 s for ~850, 0.28 s for ~2.4k (0.27-0.50 s
+before the prefill work).
 
 **Accuracy.** GSM8K (sgl-eval 0.1.3, 200 examples, thinking on, temperature 1.0, top_p 0.95, top_k 20, max 32,768
 tokens): BF16 98.5% (target only), NVFP4 97.5% (`mtp`, 12-04) and 98.5% (`mtp`, 12-08, with the prefill work). Against the BF16 model as judge, NVFP4 picks about five
