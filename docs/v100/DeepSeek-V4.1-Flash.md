@@ -69,6 +69,16 @@ Rows dated 2026-12-15 are DeepSeek-V4.1-Flash-1214, streamed chat requests on `s
 
 The original release measured the same on the 2026-11-30 build: `merge_sorted` 14.4 / 13.4 / 14.1 tok/s, review 8.8, follow-up turns 0.87 / 2.1 / 3.1 s. Only the six-prompt mix moved (8.8 then), single greedy runs whose answers differ between the two checkpoints. Acceptance depends on the text: code and tool calls accept 4 to 6 tokens per step, free prose (reviews, explanations, reasoning) 2 to 3.5, so prose decodes at roughly two thirds of the coding rate. The 2.8 tok/s cell is greedy padding, the case this model loops on. It is a different number from the 14.3 tok/s coding rate and from the ~300 tok/s uncached suffix above. The 117 tok/s scout is the cold first touch; 558 tok/s is the same box after that spill was already warm. Temperature 0 is right for short code and wrong for long prose. Use `temperature=1`, `top_p=1.0` for chat, DeepSeek's recommendation for 1214. The ship script leaves `/health` as a liveness probe (no generation), so a load balancer GET does not drop the sticky pin. `/health_generate` on an idle server does generate: the pin is kept, its CSA2 image goes to the session store, and the next turn loads it back and resumes. With the session store off, a `/health_generate` drops the pin.
 
+**Accuracy.** GSM8K test questions 5 to 223 (219 questions; 0 to 4 are the five worked examples in the prompt), SGLang's 5-shot GSM8K prompt sent as plain text to `/generate`, temperature 0, up to 512 tokens, one request pair at a time (2026-12-15):
+
+| checkpoint | build | correct |
+|---|---|---|
+| 1214 | 2026-12-15 | **92.7%** (203/219) |
+| original release | 2026-12-15 | 86.8% (190/219) |
+| original release | 2026-10-07 | 86.8% (190/219) |
+
+Question by question, 1214 fixed 22 of the original's wrong answers and got 9 of its right ones wrong (exact McNemar test, p = 0.03). The original release scored the same on both builds (4 answers changed each way), so the engine changes since October did not cost accuracy. No request failed; one 1214 answer hit the 512-token limit. This is a plain-text few-shot test, not the sgl-eval chat test on the other model pages, so its numbers do not compare with theirs.
+
 ## Reference recipe
 
 The wrapper is the supported entry. It exports the env knobs that are not CLI flags, then launches the server.
