@@ -12,7 +12,7 @@ keeps checking and never answers. Every puzzle has exactly one answer among
 
 Requests send no sampling parameters, so each model runs with the defaults
 from its generation_config.json; --param sets request fields for a model that
-ships none (DeepSeek-V4.1-Flash: --param temperature=1 top_p=0.95
+ships none (DeepSeek-V4.1-Flash-1214: --param temperature=1 top_p=1.0
 'chat_template_kwargs={"thinking": true}'). A run passes when the final ANSWER
 is the key and the reply finished before --max-tokens.
 

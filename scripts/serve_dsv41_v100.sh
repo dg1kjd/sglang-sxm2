@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# V1 launch shape for official deepseek-ai/DeepSeek-V4.1-Flash on 8xV100.
+# V1 launch shape for official deepseek-ai/DeepSeek-V4.1-Flash-1214 on 8xV100.
 # Bind is the same as Qwen: 0.0.0.0:11435 (SGLANG_V100_HOST/PORT).
 # Mixed MXFP4 experts + MXFP8 dense (packed e4m3+UE8M0 on SM70; tensor-core kernel up to 32 rows).
 # SGLANG_DSV41_MXFP8_W8A16=0 unpacks dense MXFP8 to FP16.
@@ -26,7 +26,7 @@ export TORCH_CUDA_ARCH_LIST=7.0
 export FLASHINFER_DISABLE_VERSION_CHECK=1
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
 
-MODEL="${MODEL_PATH:-$HOME/models/DeepSeek-V4.1-Flash}"
+MODEL="${MODEL_PATH:-$HOME/models/DeepSeek-V4.1-Flash-1214}"
 # SGLANG_V100_FETCH_WEIGHTS=1: download the tested checkpoint (scripts/v100_weights.json) when MODEL_PATH
 # does not exist, then stop; the fresh page cache would compete with the load, so drop it before the first start.
 if [[ ! -e "$MODEL" && "${SGLANG_V100_FETCH_WEIGHTS:-0}" == 1 ]]; then

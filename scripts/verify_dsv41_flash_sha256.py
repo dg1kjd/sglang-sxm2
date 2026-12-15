@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Verify DeepSeek-V4.1-Flash shards against official HuggingFace LFS SHA256.
 
-Hashes come from the Hub tree (LFS oid), frozen next to the model as SHA256SUMS.
+Hashes come from the Hub tree that `hf download` saves next to the model (LFS oid,
+revision pinned in v100_weights.json, DSV41_REVISION overrides), frozen as SHA256SUMS.
 Does not download. Missing shards are reported, not hashed.
 """
 
@@ -13,8 +14,11 @@ import os
 import sys
 from pathlib import Path
 
-MODEL = Path(os.environ.get("MODEL_PATH", os.path.expanduser("~/models/DeepSeek-V4.1-Flash")))
-TREE = MODEL / ".cache/huggingface/trees/dba1be0a40aa45a94ad051997016db3960a90277.json"
+MODEL = Path(os.environ.get("MODEL_PATH", os.path.expanduser("~/models/DeepSeek-V4.1-Flash-1214")))
+REVISION = os.environ.get("DSV41_REVISION") or json.loads(
+    (Path(__file__).resolve().parent / "v100_weights.json").read_text()
+)["dsv41"]["revision"]
+TREE = MODEL / f".cache/huggingface/trees/{REVISION}.json"
 SUMS = MODEL / "SHA256SUMS"
 GOT = MODEL / "SHA256SUMS.got"
 LOG = MODEL / "SHA256SUMS.log"

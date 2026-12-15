@@ -116,7 +116,7 @@ services:
     cap_add: [SYS_NICE]
     environment:
       <<: *env
-      MODEL_PATH: /models/DeepSeek-V4.1-Flash
+      MODEL_PATH: /models/DeepSeek-V4.1-Flash-1214
       # Needs 1 GiB hugepages on the GPU-local NUMA node, reserved on the host.
       # The server finds that node itself; these override it when set.
       SGLANG_DSV41_ENGRAM_NUMA_NODE:

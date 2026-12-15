@@ -61,6 +61,6 @@ def register_token_space_models() -> None:
         try:
             module = importlib.import_module(name)
         except Exception as e:
-            logger.warning(f"Ignore import error when loading {name}: {e}")
+            logger.warning(f"Skipped {name}, import problem: {e}")
             continue
         register_token_space_classes(module)

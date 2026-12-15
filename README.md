@@ -19,7 +19,7 @@ SXM2 (NVLink) is only needed for speed. Any set of 32 GB V100s should work, PCIe
 |---|---|---|---|
 | **[GLM-5.3-Flash](docs/v100/GLM-5.3-Flash.md)**, 320B MoE, NVFP4, MTP | 8× V100 32 GB | 240k | **Agentic coding.** The primary model, with image and video input |
 | **[Qwen4-35B-A3B](docs/v100/Qwen4-35B-A3B.md)**, 35B MoE (3B active), NVFP4 with the DFlash2 draft, or the official BF16 | 4× V100 32 GB | 1M | **Agentic coding on four cards.** The full 1M context, image and video input, ~510 tok/s on code (~250 on mixed text), up to 3 parallel requests |
-| **[DeepSeek-V4.1-Flash](docs/v100/DeepSeek-V4.1-Flash.md)**, official MXFP8 + MXFP4, DSpark | 8× V100 32 GB, ~300 GiB host RAM | 262k | **Best reasoning and world knowledge** here. The full official checkpoint, for agentic coding where answer quality matters more than speed |
+| **[DeepSeek-V4.1-Flash-1214](docs/v100/DeepSeek-V4.1-Flash.md)**, official MXFP8 + MXFP4, DSpark | 8× V100 32 GB, ~300 GiB host RAM | 262k | **Best reasoning and world knowledge** here. The full official checkpoint, for agentic coding where answer quality matters more than speed |
 | **[Hy4-flash](docs/v100/Hy4-flash.md)**, 220B MoE, NVFP4, DFly | 8× V100 32 GB | 262k | Fast tool-call turns over the full 262k context, image and video input. Still being evaluated against GLM-5.3-Flash |
 | **[Qwen3.8-Flash-Next](docs/v100/Qwen3.8-Flash-Next.md)**, 125B MoE, NVFP4, MTP | 4× V100 32 GB | 262k | Coding and chat on four cards, image input, up to 3 parallel requests. Qwen4-35B-A3B has taken its place as the four-card model |
 | **[MiniMax-H3](docs/v100/MiniMax-H3.md)**, video + audio | 4× V100 32 GB | 4–15 s clips | Text-to-video, keyframes, reference image/video/audio |
@@ -70,7 +70,7 @@ The NVFP4 export with RadixArk's DFlash2 draft (`dflash`), over the full 1,048,5
 
 DeepSeek-V4.1-Flash is the strongest model here for reasoning and world knowledge. It runs from the official checkpoint, with Engram tables in host RAM, experts spilled to the host, and sparse attention, on hardware it was never meant for. As far as we know, no other engine runs it on V100s, let alone for local agentic coding. It has carried a multi-hour Claude Code session.
 
-It is slow: about 14 tok/s on short code, 7 to 9 on prose. The resident conversation is never re-prefilled, so a turn that adds a 700-token tool result reaches its first token in about 3 s.
+It is slow: about 14 tok/s on short code, 5 to 9 on prose. The resident conversation is never re-prefilled, so a turn that adds a 700-token tool result reaches its first token in about 3 s.
 
 ### Hy4-flash: fast tool-call turns over 262k
 
@@ -179,10 +179,10 @@ hf download local-inference-lab/Qwen3.8-Flash-Next-NVFP4 --revision 6c01ac378d22
   --local-dir ~/models/Qwen3.8-Flash-Next-NVFP4-QAD
 FLASH_NEXT_MODEL=~/models/Qwen3.8-Flash-Next-NVFP4-QAD bash scripts/serve_qwen38_flash_next_nvfp4_v100.sh mtp
 
-# DeepSeek-V4.1-Flash, 8 GPUs (reserve 1 GiB hugepages and turn MGLRU off first, see its page)
-hf download deepseek-ai/DeepSeek-V4.1-Flash --revision dba1be0a40aa45a94ad051997016db3960a90277 \
-  --local-dir ~/models/DeepSeek-V4.1-Flash
-MODEL_PATH=~/models/DeepSeek-V4.1-Flash bash scripts/serve_dsv41_v100.sh
+# DeepSeek-V4.1-Flash-1214, 8 GPUs (reserve 1 GiB hugepages and turn MGLRU off first, see its page)
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 --revision 1589ebaad349c28fa53ee02584ff0b48c1728522 \
+  --exclude "*.py" --local-dir ~/models/DeepSeek-V4.1-Flash-1214
+MODEL_PATH=~/models/DeepSeek-V4.1-Flash-1214 bash scripts/serve_dsv41_v100.sh
 
 # MiniMax-H3 video, 4 GPUs, port 30010. Two partitions; Ref2VA links FL2VA's shared parts.
 hf download MiniMaxAI/MiniMax-H3 --revision 42ed227ee7df40d41602854ae760620d6eb651fe \
@@ -211,6 +211,7 @@ Read these before you update an existing setup.
 - **Qwen3.8:** we switched to [local-inference-lab's QAD checkpoint](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-NVFP4) (download under [Run](#run)), and Docker's `qwen38` service now loads `Qwen3.8-Flash-Next-NVFP4-QAD` from `MODELS_DIR`. [RadixArk's checkpoint](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4) should still work (Docker: `QWEN38_CHECKPOINT=Qwen3.8-Flash-Next-NVFP4`; download it yourself, the automatic download fetches the QAD checkpoint), but we no longer test it. The QAD weights stay closer to the 16-bit model: RadixArk's now and then emit an odd token where 4-bit rounding leaves two tokens nearly tied.
 - **Qwen3.8:** the first launch after this update deletes the model's pages in the disk tier (`~/hicache_storage`) once, so its first long prompts prefill cold. Older scripts missed the page file names SGLang has used since 2026-11 and could keep pages written under other weights, such as RadixArk's.
 - **Docker, Qwen4:** the `qwen4` service now starts in `dflash` mode and downloads RadixArk's DFlash2 draft (0.8 GiB) next to the model. With `QWEN4_CHECKPOINT=Qwen4-35B-A3B` (BF16), run it in `mtp` mode.
+- **DeepSeek-V4.1-Flash:** the script and the Docker `dsv41` service now load DeepSeek's December update, [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214), from `DeepSeek-V4.1-Flash-1214` (download under [Run](#run), another 475 GiB). Same architecture and quantization as the original release; DeepSeek reports much better agentic-coding scores and fewer tool-call round trips (it calls tools in parallel). On this engine it decodes at the same speed as the original and passes the same checks (gsm8k, needle at 245k tokens, tool calls, images). `MODEL_PATH` still selects any directory, so the old checkpoint keeps working until you delete it. Docker: rebuild the image (`docker compose -f docker/v100-compose.yaml build glm53`) before `up dsv41`; an image built before this update would download the original release into the new directory.
 - **Qwen4:** the host KV tier is now 1.2× the GPU KV pool. It was 8 GiB per GPU, and a prompt near 1M tokens could fail with "Prefill out of memory". Host RAM use rises with it; the model page has the numbers.
 
 ## Connect
