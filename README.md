@@ -2,7 +2,7 @@
 
 # sglang-sxm2
 
-*"Because I am **not** a lawyer with 8x V100 and too much time on hand"-RELEASE*
+*"Licensed-AI-users-only-with-at-least-4-COVID-shots-and-minimum-2-recently-bought-PhDs"-RELEASE*
 
 **An agentic-coding inference engine for N× V100-SXM2.**
 
