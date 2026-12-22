@@ -86,6 +86,15 @@ QWEN38_EFFORT_ALIASES = (
     ("max", "xhigh"),
 )
 
+# Muse Glimmer knows low / medium / high / xhigh and raises on any other level.
+# It always reasons, so none gets the lowest level.
+MUSE_GLIMMER_EFFORT_ALIASES = (
+    ("none", "low"),
+    ("minimal", "low"),
+    ("ultra", "xhigh"),
+    ("max", "xhigh"),
+)
+
 
 @dataclass(frozen=True)
 class ReasoningToggleConfig:
@@ -96,6 +105,9 @@ class ReasoningToggleConfig:
     # (requested, rendered) reasoning_effort pairs for templates that silently
     # map unknown levels to their strongest one.
     effort_aliases: tuple[tuple[str, str], ...] = ()
+    default_effort: Optional[str] = None
+    # Whether the template also applies default_effort to an explicit None.
+    default_effort_covers_null: bool = False
 
     @property
     def always_on(self) -> bool:
@@ -115,11 +127,83 @@ class _GenerationTagExtension(jinja2.ext.Extension):
         return jinja2.nodes.Scope(body).set_lineno(lineno)
 
 
+def _parse_template(template: str) -> Optional[jinja2.nodes.Template]:
+    try:
+        env = jinja2.Environment(
+            extensions=[jinja2.ext.loopcontrols, _GenerationTagExtension]
+        )
+        return env.parse(template)
+    except Exception:
+        # Malformed or pathologically nested templates must not abort startup.
+        return None
+
+
+def _unset_guard_covers_none(test: jinja2.nodes.Node, param: str) -> Optional[bool]:
+    """For ``param is not defined [or param is none]`` in either order, whether
+    the ``is none`` term is present; None for any other test."""
+    terms = [test.left, test.right] if isinstance(test, jinja2.nodes.Or) else [test]
+    undefined = [
+        isinstance(t, jinja2.nodes.Not)
+        and isinstance(t.node, jinja2.nodes.Test)
+        and t.node.name == "defined"
+        and isinstance(t.node.node, jinja2.nodes.Name)
+        and t.node.node.name == param
+        for t in terms
+    ]
+    is_none = [
+        isinstance(t, jinja2.nodes.Test)
+        and t.name == "none"
+        and isinstance(t.node, jinja2.nodes.Name)
+        and t.node.name == param
+        for t in terms
+    ]
+    if not any(undefined) or not all(u or n for u, n in zip(undefined, is_none)):
+        return None
+    return any(is_none)
+
+
+def _template_omission_default(template: str, param: str) -> Optional[Tuple[str, bool]]:
+    """The constant a top-level ``{% if param is not defined %}{% set param =
+    '…' %}{% endif %}`` assigns, if nothing else binds ``param`` or reads it
+    earlier; only then does passing that value render the same as omitting it.
+    The flag says whether the guard also assigns it over an explicit None."""
+    tree = _parse_template(template)
+    if tree is None:
+        return None
+    bindings = [
+        node
+        for node in tree.find_all(jinja2.nodes.Name)
+        if node.name == param and node.ctx in ("store", "param")
+    ]
+    if len(bindings) != 1:
+        return None
+    for node in tree.body:
+        covers_none = (
+            _unset_guard_covers_none(node.test, param)
+            if isinstance(node, jinja2.nodes.If)
+            else None
+        )
+        if (
+            covers_none is not None
+            and not node.elif_
+            and not node.else_
+            and len(node.body) == 1
+            and isinstance(node.body[0], jinja2.nodes.Assign)
+            and node.body[0].target is bindings[0]
+            and isinstance(node.body[0].node, jinja2.nodes.Const)
+            and isinstance(node.body[0].node.value, str)
+        ):
+            return node.body[0].node.value, covers_none
+        if any(name.name == param for name in node.find_all(jinja2.nodes.Name)):
+            return None
+    return None
+
+
 def _has_toggle_default_assignment(
     ctx: TemplateDetectionContext, param: str, default: bool
 ) -> bool:
-    """True if the template applies Jinja's ``default`` filter (or its ``d``
-    alias) to ``param`` with working-toggle semantics and the given default,
+    """True if a guarded assignment or Jinja's ``default`` filter (or its ``d``
+    alias) gives ``param`` working-toggle semantics and the given default,
     e.g. ``{%- set enable_thinking = enable_thinking | default(false) -%}``
     (Laguna-XS-2.1) or ``default(true)`` (Laguna-S-2.1).
 
@@ -130,18 +214,12 @@ def _has_toggle_default_assignment(
     default-off toggle; only ``default(true, true)`` collapses the toggle
     (an explicit False is replaced by True) and is not matched.
     """
-    try:
-        env = jinja2.Environment(
-            extensions=[jinja2.ext.loopcontrols, _GenerationTagExtension]
-        )
-        tree = env.parse(ctx.template)
-    except jinja2.TemplateError:
+    tree = _parse_template(ctx.template)
+    if tree is None:
         return False
-    except Exception:
-        # e.g. RecursionError on a pathologically nested template; detection
-        # must never take down server startup (mirrors
-        # detect_inline_system_support).
-        return False
+    guarded_default = _get_guarded_toggle_default(tree, param)
+    if guarded_default is not None:
+        return guarded_default is default
     for node in tree.find_all(jinja2.nodes.Filter):
         if node.name not in ("default", "d") or node.dyn_args or node.dyn_kwargs:
             continue
@@ -166,6 +244,44 @@ def _has_toggle_default_assignment(
         if default_value is default:
             return True
     return False
+
+
+def _get_guarded_toggle_default(tree, param) -> Optional[bool]:
+    # Only infer a single binding; competing writes and nested scopes are not
+    # evaluated. The existing rules handle other template conventions.
+    writes = [
+        node
+        for node in tree.find_all(jinja2.nodes.Name)
+        if node.name == param and node.ctx == "store"
+    ]
+    if len(writes) != 1:
+        return None
+    for guard in tree.body:
+        if not isinstance(guard, jinja2.nodes.If) or guard.else_ or guard.elif_:
+            continue
+        test = guard.test
+        negated = isinstance(test, jinja2.nodes.Not)
+        if negated:
+            test = test.node
+        if not (
+            isinstance(test, jinja2.nodes.Test)
+            and isinstance(test.node, jinja2.nodes.Name)
+            and test.node.name == param
+            and (
+                (test.name == "defined" and negated)
+                or (test.name == "undefined" and not negated)
+            )
+        ):
+            continue
+        for statement in guard.body:
+            if (
+                isinstance(statement, jinja2.nodes.Assign)
+                and statement.target is writes[0]
+                and isinstance(statement.node, jinja2.nodes.Const)
+                and isinstance(statement.node.value, bool)
+            ):
+                return statement.node.value
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -204,6 +320,17 @@ REASONING_MODE_RULES = (
         # GLM-5.3's generation prompt opens <think>, so the output carries no
         # opening tag; lambda because _is_glm53 is defined below.
         predicate=lambda ctx: _is_glm53(ctx),
+    ),
+    DetectionRule(
+        name="muse_glimmer_reasoning_effort",
+        value=ReasoningToggleConfig(
+            special_case="always", effort_aliases=MUSE_GLIMMER_EFFORT_ALIASES
+        ),
+        predicate=lambda ctx: (
+            ctx.has_text("reasoning_effort_map")
+            and ctx.has_text("Reasoning strength: ")
+            and ctx.has_text("<|start|>")
+        ),
     ),
     DetectionRule(
         name="mistral_reasoning_effort",
@@ -249,13 +376,8 @@ REASONING_MODE_RULES = (
         value=ReasoningToggleConfig(
             toggle_param="enable_thinking", default_enabled=False
         ),
-        predicate=lambda ctx: (
-            ctx.has_pattern(
-                r"{%\s*if\s+not\s+enable_thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+enable_thinking\s*=\s*(?:false|False)\s*%}",
-                re.DOTALL,
-            )
-            or _has_toggle_default_assignment(ctx, "enable_thinking", False)
+        predicate=lambda ctx: _has_toggle_default_assignment(
+            ctx, "enable_thinking", False
         ),
     ),
     DetectionRule(
@@ -289,12 +411,7 @@ REASONING_MODE_RULES = (
         ),
         predicate=lambda ctx: (
             ctx.has_pattern(
-                r"{%\s*if\s+not\s+enable_thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+enable_thinking\s*=\s*(?:true|True)\s*%}",
-                re.DOTALL,
-            )
-            or ctx.has_pattern(
-                r"set\s+enable_thinking\s*=\s*enable_thinking\s+if\s+enable_thinking\s+is\s+defined\s+else\s+(?:true|True)"
+                r"set\s+enable_thinking\s*=\s*enable_thinking\s+if\s+enable_thinking\s+is\s+defined\s+else\s+(?:true|True|['\"]hybrid['\"])"
             )
             or ctx.has_pattern(
                 r"enable_thinking\s+is\s+defined\s+and\s+(?:enable_thinking\s+is\s+false|not\s+enable_thinking)"
@@ -309,25 +426,13 @@ REASONING_MODE_RULES = (
     DetectionRule(
         name="explicit_thinking_default_false",
         value=ReasoningToggleConfig(toggle_param="thinking", default_enabled=False),
-        predicate=lambda ctx: (
-            ctx.has_pattern(
-                r"{%\s*if\s+not\s+thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+thinking\s*=\s*(?:false|False)\s*%}",
-                re.DOTALL,
-            )
-            or _has_toggle_default_assignment(ctx, "thinking", False)
-        ),
+        predicate=lambda ctx: _has_toggle_default_assignment(ctx, "thinking", False),
     ),
     DetectionRule(
         name="thinking_default_true",
         value=ReasoningToggleConfig(toggle_param="thinking", default_enabled=True),
         predicate=lambda ctx: (
             ctx.has_pattern(
-                r"{%\s*if\s+not\s+thinking\s+is\s+defined\s*%}.*?"
-                r"{%\s*set\s+thinking\s*=\s*(?:true|True)\s*%}",
-                re.DOTALL,
-            )
-            or ctx.has_pattern(
                 r"set\s+thinking\s*=\s*thinking\s+if\s+thinking\s+is\s+defined\s+else\s+(?:true|True)"
             )
             or ctx.has_pattern(
@@ -525,7 +630,10 @@ def _is_poolside_v1(ctx):
 
 
 def _is_mimo(ctx):
-    return _toggle_config(ctx) == ReasoningToggleConfig(
+    # A newly detected default-off toggle alone does not identify MiMo.
+    return (
+        ctx.has_text("You are MiMo") or ctx.has_text("keep_all_reasoning")
+    ) and _toggle_config(ctx) == ReasoningToggleConfig(
         toggle_param="enable_thinking", default_enabled=False
     )
 
@@ -556,10 +664,22 @@ def _is_step3p5(ctx):
     )
 
 
+def _is_step5(ctx):
+    return (
+        _is_step3p5(ctx)
+        and ctx.has_text("preserve_thinking")
+        and ctx.has_pattern(r"\{%-?\s*generation\s*-?%\}")
+    )
+
+
 def _is_step3(ctx):
     return ctx.has_text("<steptml:invoke") or (
         ctx.has_text("<｜tool_calls_begin｜>") and ctx.has_text("<｜tool_sep｜>")
     )
+
+
+def _is_zyphra_xml(ctx):
+    return ctx.has_text("<zyphra_tool_call>") and ctx.has_text("<function=")
 
 
 def _is_qwen3_coder(ctx):
@@ -577,8 +697,10 @@ def _is_qwen4(ctx):
 
 
 def _is_qwen3(ctx):
-    return _toggle_config(ctx) == ReasoningToggleConfig(
-        toggle_param="enable_thinking", default_enabled=True
+    return (
+        ctx.reasoning_config is not None
+        and ctx.reasoning_config.toggle_param == "enable_thinking"
+        and ctx.reasoning_config.default_enabled is not None
     )
 
 
@@ -638,13 +760,14 @@ REASONING_PARSER_RULES = (
     DetectionRule(name="nemotron_3", value="nemotron_3", predicate=_is_nemotron_3),
     DetectionRule(name="glm45", value="glm45", predicate=_is_glm_family),
     DetectionRule(name="hunyuan", value="hunyuan", predicate=_is_hunyuan),
+    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="poolside_v1", value="poolside_v1", predicate=_is_poolside_v1),
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
     DetectionRule(name="minimax_m3", value="minimax-m3", predicate=_is_minimax_m3),
     DetectionRule(name="minimax", value="minimax", predicate=_is_minimax),
+    DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
-    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="qwen3", value="qwen3", predicate=_is_qwen3),
     DetectionRule(
         name="deepseek_v41", value="deepseek-v41", predicate=_is_deepseek_v41
@@ -689,10 +812,11 @@ TOOL_CALL_PARSER_RULES = (
     DetectionRule(name="glm45", value="glm", predicate=_is_glm_family),
     DetectionRule(name="minicpm5", value="minicpm5", predicate=_is_minicpm5),
     DetectionRule(name="hunyuan", value="hunyuan", predicate=_is_hunyuan),
+    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="poolside_v1", value="poolside_v1", predicate=_is_poolside_v1),
+    DetectionRule(name="step5", value="step5", predicate=_is_step5),
     DetectionRule(name="step3p5", value="step3p5", predicate=_is_step3p5),
     DetectionRule(name="step3", value="step3", predicate=_is_step3),
-    DetectionRule(name="ling3", value="ling3", predicate=_is_ling3),
     DetectionRule(name="xml_kv_tool_call", value="glm", predicate=_is_xml_kv_tool_call),
     DetectionRule(name="mimo", value="mimo", predicate=_is_mimo),
     DetectionRule(
@@ -700,6 +824,7 @@ TOOL_CALL_PARSER_RULES = (
         value="granite_toolcall_parser",
         predicate=lambda ctx: _is_granite_thinking_parser(ctx) and _is_qwen3_coder(ctx),
     ),
+    DetectionRule(name="zyphra_xml", value="zyphra_xml", predicate=_is_zyphra_xml),
     DetectionRule(name="qwen3_coder", value="qwen3_coder", predicate=_is_qwen3_coder),
     DetectionRule(name="qwen", value="qwen", predicate=_is_qwen3),
     DetectionRule(name="deepseek_v3", value="deepseekv3", predicate=_is_deepseek_v3),
@@ -773,7 +898,16 @@ def detect_reasoning_pattern(
     )
     for rule in REASONING_MODE_RULES:
         if rule.predicate(ctx):
-            return rule.value.always_on, rule.value
+            config = rule.value
+            if config.special_case == "mistral":
+                omission = _template_omission_default(template, "reasoning_effort")
+                if omission is not None:
+                    config = replace(
+                        config,
+                        default_effort=omission[0],
+                        default_effort_covers_null=omission[1],
+                    )
+            return config.always_on, config
 
     return False, None
 
@@ -884,6 +1018,33 @@ def _log_undetected_parser(attr: str, label: str) -> None:
     )
 
 
+_MISTRAL_COMMON_PARSERS = (
+    ("reasoning_parser", "reasoning parser", ("[THINK]", "[/THINK]")),
+    ("tool_call_parser", "tool-call parser", ("[TOOL_CALLS]",)),
+)
+
+
+def _mistral_common_auto_parsers(
+    tokenizer, needs: Tuple[str, ...]
+) -> Dict[str, Optional[str]]:
+    """The mistral parsers for the control tokens a mistral-common tokenizer defines."""
+    vocab = tokenizer.get_vocab()
+    resolved: Dict[str, Optional[str]] = {}
+    for attr, label, tokens in _MISTRAL_COMMON_PARSERS:
+        if attr not in needs:
+            continue
+        if all(token in vocab for token in tokens):
+            resolved[attr] = "mistral"
+            logger.info(
+                f"Auto-detected --{attr.replace('_', '-')} as 'mistral' from "
+                "the mistral-common tokenizer's control tokens"
+            )
+        else:
+            _log_undetected_parser(attr, label)
+            resolved[attr] = None
+    return resolved
+
+
 def _declare_python_template_parsers(server_args, template, needs) -> None:
     """Resolve the ``auto`` parsers to the ones a Python chat template declares."""
     detected = {attr: getattr(template, attr) for attr in needs}
@@ -896,10 +1057,7 @@ def _declare_python_template_parsers(server_args, template, needs) -> None:
 
 
 def _checkpoint_python_chat_template(server_args, template):
-    """The Python chat template replacing the checkpoint's ``template``, if any.
-
-    Mirrors TemplateManager's selection when ``--chat-template`` is not set.
-    """
+    """Resolve templates whose automatic parsers need config-aware matching."""
     from sglang.srt.parser.python_chat_template import (
         may_replace_jinja_template,
         resolve_python_chat_template,
@@ -959,6 +1117,8 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
 
     if "KimiK3" in arch or model_type == "kimi_k3":
         reasoning_parser, tool_call_parser = "kimi_k3", "kimi_k3"
+    elif "Ernie5_5" in arch or model_type == "ernie5_5_moe":
+        reasoning_parser, tool_call_parser = "ernie55", "ernie55"
     elif arch == "IQuestQ1ForCausalLM":
         reasoning_parser, tool_call_parser = "iquest_q1", "iquest_q1"
     elif arch in (
@@ -999,12 +1159,12 @@ def _architecture_auto_parsers(server_args, needs: Tuple[str, ...]) -> Dict[str,
 
 
 def _architecture_parser_defaults(server_args) -> Dict[str, str]:
-    """Parser defaults implied by an architecture when the caller omitted them."""
+    """Parser settings implied by an architecture for omitted or auto fields."""
     cfg = resolving_view(server_args)
     missing = tuple(
         attr
         for attr in ("reasoning_parser", "tool_call_parser")
-        if getattr(cfg, attr) is None
+        if getattr(cfg, attr) in (None, "auto")
     )
     if not missing:
         return {}
@@ -1015,10 +1175,14 @@ def _architecture_parser_defaults(server_args) -> Dict[str, str]:
     config = model_config.hf_config
     architectures = getattr(config, "architectures", None) or []
     arch = architectures[0] if architectures else ""
-    if arch != "MuseSparkForConditionalGeneration":
+    if arch == "MuseSparkForConditionalGeneration":
+        parser, unresolved = "muse", None
+    elif arch in ("GigaChat4ForCausalLM", "GigaChat4ForCausalLMNextN"):
+        parser, unresolved = "gigachat4", "auto"
+    else:
         return {}
 
-    defaults = {attr: "muse" for attr in missing}
+    defaults = {attr: parser for attr in missing if getattr(cfg, attr) == unresolved}
     for attr, value in defaults.items():
         logger.info(
             "Defaulting --%s to '%s' for model architecture '%s'",
@@ -1076,6 +1240,7 @@ def resolve_auto_parsers(server_args) -> None:
             return
 
     from sglang.srt.hf_transformers import get_tokenizer
+    from sglang.srt.hf_transformers.mistral_utils import is_mistral_common_tokenizer
 
     try:
         explicit_jinja_template = _load_explicit_jinja_template(chat_template_arg)
@@ -1097,6 +1262,16 @@ def resolve_auto_parsers(server_args) -> None:
         )
     except Exception as e:
         logger.warning(f"Failed to load tokenizer for auto-detection: {e}")
+
+    # A mistral-common tokenizer renders chats without Jinja; its chat_template
+    # is a placeholder that no template rule can match.
+    if chat_template_arg is None and is_mistral_common_tokenizer(tokenizer):
+        declare_resolution(
+            server_args,
+            "template-detection",
+            **_mistral_common_auto_parsers(tokenizer, needs),
+        )
+        return
 
     template = explicit_jinja_template
     if template is None and tokenizer is not None:

@@ -7,7 +7,7 @@ The checkpoint is local-inference-lab's quantization-aware distilled (QAD) NVFP4
 ```bash
 # `hf` comes with the venv (huggingface_hub is in requirements.txt).
 hf download local-inference-lab/Qwen3.8-Flash-Next-NVFP4 \
-  --revision 6c01ac378d22f6652c9f392c87700496eca8e5dc \
+  --revision c7905098299b9db92f4fa6814759be6e609632f7 \
   --local-dir ~/models/Qwen3.8-Flash-Next-NVFP4-QAD
 
 export FLASH_NEXT_MODEL=~/models/Qwen3.8-Flash-Next-NVFP4-QAD
@@ -17,7 +17,7 @@ Or set `SGLANG_V100_FETCH_WEIGHTS=1` when you start the serve script: it downloa
 
 | | |
 |---|---|
-| checkpoint | [`local-inference-lab/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-NVFP4), revision `6c01ac378d` |
+| checkpoint | [`local-inference-lab/Qwen3.8-Flash-Next-NVFP4`](https://huggingface.co/local-inference-lab/Qwen3.8-Flash-Next-NVFP4), revision `c790509829` |
 | base model | [`Qwen/Qwen3.8-Flash-Next`](https://huggingface.co/Qwen/Qwen3.8-Flash-Next) |
 | quantisation | NVFP4 experts and PLE table, MXFP8 dense layers (modelopt, QAD), FP16 KV cache at runtime |
 

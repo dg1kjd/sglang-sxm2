@@ -298,6 +298,89 @@ class TestSm70Dsv41HostGemv(CustomTestCase):
         )
         torch.testing.assert_close(y.cuda(), ref.view(-1), rtol=_RTOL, atol=_ATOL)
 
+    def _clamp_case(self, seed):
+        """Inputs large enough that gate/up cross DSV4.1's swiglu_limit of 10."""
+        from sglang.kernels.ops.moe.sm70_dsv41_mxfp4_moe_decode import (
+            sm70_dsv41_mxfp4_moe_decode,
+        )
+
+        device = torch.device("cuda")
+        torch.manual_seed(seed)
+        layer = _pack_layer(device, 1)
+        x = torch.randn(1, DSV41_FLASH_HIDDEN_SIZE, dtype=torch.float16, device=device)
+        x *= 4.0
+        topk_ids = torch.tensor([[0, -1, -1, -1, -1, -1]], dtype=torch.int32, device=device)
+        topk_weights = torch.tensor(
+            [[0.6, 0.0, 0.0, 0.0, 0.0, 0.0]], dtype=torch.float32, device=device
+        )
+        args = (
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+            topk_ids,
+            topk_weights,
+        )
+        ref = sm70_dsv41_mxfp4_moe_decode(*args, swiglu_limit=10.0)
+        unclamped = sm70_dsv41_mxfp4_moe_decode(*args)
+        # The case must exercise the clamp, or it proves nothing.
+        self.assertFalse(torch.allclose(ref, unclamped, rtol=_RTOL, atol=_ATOL))
+        return layer, x, topk_ids, topk_weights, ref
+
+    def test_swiglu_limit_cpu_expert_matches_gpu(self):
+        from sglang.kernels.ops.moe.sm70_dsv41_spill_host_gemv import (
+            host_mxfp4_moe_expert,
+        )
+
+        layer, x, _, _, ref = self._clamp_case(19)
+        host = (
+            x.view(-1).cpu(),
+            layer.w13_weight[0].cpu(),
+            layer.w13_weight_scale[0].cpu(),
+            layer.w2_weight[0].cpu(),
+            layer.w2_weight_scale[0].cpu(),
+        )
+        y = host_mxfp4_moe_expert(*host, weight=0.6, swiglu_limit=10.0)
+        torch.testing.assert_close(y.cuda(), ref.view(-1), rtol=_RTOL, atol=_ATOL)
+        y0 = host_mxfp4_moe_expert(*host, weight=0.6)
+        self.assertFalse(torch.allclose(y0.cuda(), ref.view(-1), rtol=_RTOL, atol=_ATOL))
+
+    def test_swiglu_limit_mailbox_matches_gpu(self):
+        from sglang.kernels.ops.moe.sm70_dsv41_spill_host_gemv import (
+            host_gemv_start,
+            host_gemv_stop,
+            spill_join,
+            spill_request,
+        )
+
+        layer, x, topk_ids, topk_weights, ref = self._clamp_case(23)
+        device = x.device
+        w13_h = layer.w13_weight[0].cpu().contiguous()
+        s13_h = layer.w13_weight_scale[0].cpu().contiguous()
+        w2_h = layer.w2_weight[0].cpu().contiguous()
+        s2_h = layer.w2_weight_scale[0].cpu().contiguous()
+        # The pool keeps the limit it started with: restart it with DSV4.1's.
+        host_gemv_stop()
+        try:
+            self.assertTrue(host_gemv_start(2, swiglu_limit=10.0))
+            with self.assertRaises(RuntimeError):
+                host_gemv_start(2)
+            map_table = torch.tensor([-1], dtype=torch.int32, device=device)
+            host_map = torch.tensor([0], dtype=torch.int32, device=device)
+            bases = torch.tensor(
+                [w13_h.data_ptr(), s13_h.data_ptr(), w2_h.data_ptr(), s2_h.data_ptr(), 1],
+                dtype=torch.int64,
+                device=device,
+            )
+            ids = topk_ids.clone()
+            spill_request(ids, topk_weights, x, map_table, host_map, bases)
+            out = torch.zeros_like(x)
+            spill_join(out)
+            torch.testing.assert_close(out, ref, rtol=_RTOL, atol=_ATOL)
+        finally:
+            host_gemv_stop()
+
     def test_zero_hits_join_is_noop(self):
         from sglang.kernels.ops.moe.sm70_dsv41_spill_host_gemv import (
             host_gemv_start,

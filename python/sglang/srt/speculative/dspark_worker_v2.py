@@ -8,6 +8,7 @@ import logging
 from typing import Optional
 
 import torch
+from sglang.srt.configs.model_execution import draft_model_scope
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 from sglang.srt.server_args import ServerArgs
@@ -155,10 +156,11 @@ class DSparkWorkerV2(DFlashWorkerV2):
         if self._graph_sampler is not None and can_run_graph:
             proposals = self._graph_sampler.out[: draft_hidden.shape[0]]
         else:
-            proposals = self.draft_model.sample_greedy_block(
-                hidden_states=draft_hidden,
-                anchor_tokens=block_ids[:, 0],
-                lm_head=lm_head,
-            )
+            with draft_model_scope():
+                proposals = self.draft_model.sample_greedy_block(
+                    hidden_states=draft_hidden,
+                    anchor_tokens=block_ids[:, 0],
+                    lm_head=lm_head,
+                )
         draft_tokens[:, 0].copy_(block_ids[:, 0])
         draft_tokens[:, 1:].copy_(proposals)

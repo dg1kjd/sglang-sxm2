@@ -17,13 +17,18 @@ import copy
 from pathlib import Path
 from typing import Dict, Optional, Tuple
 
-from transformers import PretrainedConfig
+from transformers import PretrainedConfig, Qwen3Config
 from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES
 
 from sglang.srt.configs.deepseek_ocr import DeepseekVLV2Config
 from sglang.srt.configs.deepseek_v41 import (
     DeepseekV41Config,
     normalize_deepseek_v41_config,
+)
+from sglang.srt.configs.dspine import (
+    is_dspine_config,
+    normalize_dspine_config,
+    resolve_dspine_block_size,
 )
 from sglang.srt.configs.model_config_parser_registry import (
     ModelConfigParserBase,
@@ -34,6 +39,9 @@ from sglang.srt.configs.qwen4_exp import (
     QWEN4_MODEL_TYPES,
     Qwen4ExpConfig,
     normalize_qwen4_config_dict,
+)
+from sglang.srt.configs.speculators import (
+    normalize_speculators_qwen3_dense_dspark_config,
 )
 from sglang.srt.connector import create_remote_connector
 from sglang.srt.utils import is_remote_url, lru_cache_frozenset
@@ -70,6 +78,7 @@ def _apply_deepseek_ocr_overrides(config, model):
 
 _GEMMA4_MODEL_TYPES = (
     "gemma4",
+    "gemma4_text",
     "gemma4_assistant",
     "gemma4_unified",
     "gemma4_unified_assistant",
@@ -120,7 +129,7 @@ def _gemma4_attention_shapes(text_config) -> dict[str, tuple[int, int]]:
 def _apply_gemma4_attention_overrides(config):
     # Gemma4 states its shapes SWA-first: base attributes are the sliding-window
     # values and full-attention overrides them; SGLang's base is full attention.
-    text_config = config.text_config
+    text_config = config.get_text_config()
 
     if text_config.is_heterogeneous:
         # transformers states that split as a `per_layer_config`, and
@@ -179,6 +188,18 @@ def _registry_key_before_autoconfig(config_dict: dict) -> Optional[str]:
     return None
 
 
+def _try_load_speculators_qwen3_dense_config(model, config_dict, unused_kwargs):
+    normalized = normalize_speculators_qwen3_dense_dspark_config(config_dict)
+    if normalized is None:
+        return None
+
+    # The export's auto_map is not an HF AutoConfig entry. Construct the
+    # supported decoder locally while preserving the DSpark architecture.
+    config = Qwen3Config.from_dict(normalized, **unused_kwargs)
+    config._name_or_path = str(model)
+    return config
+
+
 def _try_load_qwen4_config(model, config_dict, unused_kwargs):
     normalized = normalize_qwen4_config_dict(config_dict)
     if normalized is None:
@@ -188,10 +209,9 @@ def _try_load_qwen4_config(model, config_dict, unused_kwargs):
     return config
 
 
-def _try_load_registry_config(model, revision: Optional[str], **kwargs):
-    config_dict, _ = PretrainedConfig.get_config_dict(
-        model, revision=revision, **kwargs
-    )
+def _try_load_registry_config(
+    model, revision: Optional[str], config_dict: dict, **kwargs
+):
     registry_key = _registry_key_before_autoconfig(config_dict)
     if registry_key is None:
         return None
@@ -249,14 +269,28 @@ class HfModelConfigParser(ModelConfigParserBase):
         model,
         trust_remote_code: bool,
         revision: Optional[str] = None,
+        *,
+        allow_legacy_dspine: bool = False,
         **kwargs,
     ):
-        config = _try_load_registry_config(model, revision, **kwargs)
-        if config is None:
-            config_dict, unused_kwargs = PretrainedConfig.get_config_dict(
-                model, revision=revision, **kwargs
+        config_dict, unused_kwargs = PretrainedConfig.get_config_dict(
+            model, revision=revision, **kwargs
+        )
+        if is_dspine_config(config_dict, allow_legacy=allow_legacy_dspine):
+            config = Qwen3Config.from_dict(
+                normalize_dspine_config(config_dict), **unused_kwargs
             )
+            config._name_or_path = str(model)
+        else:
+            config = _try_load_speculators_qwen3_dense_config(
+                model, config_dict, unused_kwargs
+            )
+        if config is None:
             config = _try_load_qwen4_config(model, config_dict, unused_kwargs)
+        if config is None:
+            config = _try_load_registry_config(
+                model, revision, config_dict=config_dict, **kwargs
+            )
         if config is None:
             config = _try_load_raw_mamba_config(model, revision, **kwargs)
         if config is None:
@@ -266,6 +300,18 @@ class HfModelConfigParser(ModelConfigParserBase):
                 revision=revision,
                 **kwargs,
             )
+
+        if config.model_type == "gemma4_text" and "gguf_file" in kwargs:
+            from gguf import GGUFReader
+
+            # Transformers omits these fields when converting Gemma4 GGUF configs.
+            fields = GGUFReader(kwargs["gguf_file"]).fields
+            shared_kv = fields.get("gemma4.attention.shared_kv_layers")
+            if shared_kv is not None:
+                config.num_kv_shared_layers = int(shared_kv.contents())
+            softcap = fields.get("gemma4.final_logit_softcapping")
+            if softcap is not None:
+                config.final_logit_softcapping = float(softcap.contents())
 
         if (
             config.architectures is not None
@@ -292,7 +338,11 @@ class HfModelConfigParser(ModelConfigParserBase):
 
         text_config = get_hf_text_config(config=config)
 
-        if isinstance(model, str) and text_config is not None:
+        if (
+            isinstance(model, str)
+            and text_config is not None
+            and text_config is not config
+        ):
             items = (
                 text_config.items()
                 if hasattr(text_config, "items")
@@ -386,6 +436,8 @@ def get_config(
     revision: Optional[str] = None,
     model_override_args: Optional[dict] = None,
     model_config_parser: str = "auto",
+    *,
+    allow_legacy_dspine: bool = False,
     **kwargs,
 ):
     is_gguf = check_gguf_file(model)
@@ -419,9 +471,13 @@ def get_config(
 
     if model_config_parser == "auto":
         # `model` is post-rewrite (gguf parent / runai uri / remote pull).
-        model_config_parser = "mistral" if is_mistral_model(model) else "hf"
+        model_config_parser = (
+            "mistral" if is_mistral_model(model, revision=revision) else "hf"
+        )
 
     parser = get_model_config_parser(model_config_parser)
+    if allow_legacy_dspine:
+        kwargs["allow_legacy_dspine"] = True
     try:
         config = parser.parse(
             model, trust_remote_code=trust_remote_code, revision=revision, **kwargs
@@ -469,6 +525,11 @@ def get_config(
                 setattr(config, key, {**current, **value})
             else:
                 setattr(config, key, value)
+
+    if config.architectures == ["DSpineDraftModel"]:
+        size = resolve_dspine_block_size(config.block_size, config.dflash_config)
+        config.block_size = size
+        config.dflash_config = {**config.dflash_config, "block_size": size}
 
     if is_gguf and not gguf_has_sidecar_config:
         if config.model_type not in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:

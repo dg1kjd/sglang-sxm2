@@ -44,7 +44,8 @@ struct alignas(64) SpillHostMailbox {
 extern SpillHostMailbox* dsv41_spill_mbox_host;
 extern SpillHostMailbox* dsv41_spill_mbox_dev;
 
-void dsv41_host_workers_start(int nthreads);
+// swiglu_limit: silu(min(gate, L)) * clamp(up, -L, L); no clamp when L <= 0 (swiglu_limit_func).
+void dsv41_host_workers_start(int nthreads, float swiglu_limit);
 void dsv41_host_workers_stop();
 void dsv41_mxfp4_moe_expert_serial(const uint16_t* x,
                                    const uint32_t* w13,
@@ -52,6 +53,7 @@ void dsv41_mxfp4_moe_expert_serial(const uint16_t* x,
                                    const uint32_t* w2,
                                    const uint8_t* s2,
                                    float weight,
+                                   float swiglu_limit,
                                    uint16_t* y);
 
 }  // namespace sglang::sm70_dsv41

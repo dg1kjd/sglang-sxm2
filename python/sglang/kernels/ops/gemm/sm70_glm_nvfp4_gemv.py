@@ -18,6 +18,9 @@ logger = logging.getLogger(__name__)
 _SRC_PATH = sm70_csrc("sm70_glm_nvfp4_gemv.cu")
 _EXT = None
 _LOAD_ATTEMPTED = False
+# Packs keyed by the Marlin weight's address: right for engine weights, which
+# are never freed after load. A caller that frees weights and makes new ones of
+# the same size (tests, benchmarks) can get a stale pack for a reused address.
 _PACKED: dict[tuple, torch.Tensor] = {}
 
 

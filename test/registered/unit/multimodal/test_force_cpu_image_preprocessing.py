@@ -57,7 +57,10 @@ class TestForceCpuImagePreprocessing(CustomTestCase):
             envs.SGLANG_FORCE_CPU_IMAGE_PREPROCESSING.override(True),
         ):
             device = serving_preprocessing.fast_image_processor_device(
-                object(), base_gpu_id=3, rl_on_policy_target=None
+                object(),
+                base_gpu_id=3,
+                rl_on_policy_target=None,
+                mm_preprocessing_device="auto",
             )
         self.assertEqual(device, "cpu")
 

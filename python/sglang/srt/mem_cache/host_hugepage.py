@@ -37,6 +37,10 @@ _MPOL_BIND = 2
 _MAX_NODE = 64
 
 _prefer_qwen = False
+# Free pages when this process started building the model, and the pages it has
+# mapped since. The live count would also move with the other ranks' mappings.
+_free_pages_at_start = 0
+_pages_mapped = 0
 # Mappings whose cudaHostUnregister rollback did not finish. Dropping them
 # would munmap memory CUDA still has registered.
 _retained_after_failed_unregister: list[torch.Tensor] = []
@@ -44,13 +48,35 @@ _retained_after_failed_unregister: list[torch.Tensor] = []
 
 def set_qwen_host_hugepage_preference(enabled: bool) -> None:
     """Record that this process is serving Qwen4-Exp and may use the pool."""
-    global _prefer_qwen
+    global _prefer_qwen, _free_pages_at_start, _pages_mapped
+    if enabled and not _prefer_qwen:
+        _free_pages_at_start = sum(free_1g_pages_by_node().values())
+        _pages_mapped = 0
     _prefer_qwen = bool(enabled)
 
 
 def qwen_host_hugepage_preferred() -> bool:
     """HiCache may try hugepages only after Qwen4-Exp construction, and only if enabled."""
     return _prefer_qwen and bool(envs.SGLANG_QWEN_HOST_HUGETLB.get())
+
+
+def lengths_on_ordinary_pages(mapping_lengths: list[int], *, ranks: int) -> list[int]:
+    """The mappings that will not land on this rank's share of the hugepages.
+
+    Host-memory checks charge only these to ordinary RAM: the pages of the pool
+    were taken out of it at boot. Each rank counts on an equal share.
+    """
+    if not qwen_host_hugepage_preferred():
+        return mapping_lengths
+    left = _free_pages_at_start // max(ranks, 1) - _pages_mapped
+    ordinary = []
+    for length in mapping_lengths:
+        need = (length + GIB - 1) // GIB
+        if length >= GIB and need <= left:
+            left -= need
+        else:
+            ordinary.append(length)
+    return ordinary
 
 
 def select_1g_hugepage_node(
@@ -106,6 +132,7 @@ def try_alloc_pinned_1g_hugepage(
     registration_granularity_bytes: int | None = None,
 ) -> torch.Tensor | None:
     """A DMA-registered 1 GiB hugepage tensor, or ``None`` to use ordinary pages."""
+    global _pages_mapped
     if not envs.SGLANG_QWEN_HOST_HUGETLB.get():
         return None
     n_bytes = math.prod(dims) * torch.empty([], dtype=dtype).element_size()
@@ -185,6 +212,7 @@ def try_alloc_pinned_1g_hugepage(
     if isinstance(ranges, list):
         weakref.finalize(tensor, _unregister_registered_ranges, ranges)
     tensor._sglang_hugetlb_node = node  # type: ignore[attr-defined]
+    _pages_mapped += need
     logger.info(
         "Qwen %s: %.2f GiB on NUMA node %d via 1 GiB hugepages (%d pages)",
         purpose,

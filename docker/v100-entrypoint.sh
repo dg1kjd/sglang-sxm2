@@ -4,11 +4,17 @@
 #
 #   glm53            GLM-5.3-Flash, 8 GPUs, port 11435   (GLM53_MODEL)
 #   qwen38 [mtp|target]
-#   qwen4 [mtp|target]
 #                    Qwen3.8-Flash-Next, 4 GPUs, 11435   (FLASH_NEXT_MODEL)
+#   qwen4 [dflash|mtp|target]
+#                    Qwen4-35B-A3B, 4 GPUs, 11435        (QWEN4_MODEL)
+#   glimmer15 [dflash|target]
+#                    Muse-Glimmer-1.5-30B, 4 or 2 GPUs, 11435  (GLIMMER_MODEL)
 #   dsv41            DeepSeek-V4.1-Flash-1214, 8 GPUs, 11435  (MODEL_PATH)
 #   hy4              Hy4-flash, 8 GPUs, 11435            (HY4_MODEL)
 #   sensenova        SenseNova-Loop-9B, 4 GPUs per copy, 11435  (SENSENOVA_MODEL)
+#   sophon [thinker|asr]
+#                    Sophon-Realtime-v2-29B: the thinker, 4 GPUs, 127.0.0.1:8001 (SOPHON_ROOT),
+#                    or its speech recognizer, 1 GPU, 127.0.0.1:8004 (SOPHON_ASR_MODEL)
 #   h3 [fl2va|ref2va]
 #                    MiniMax-H3 video, 4 GPUs, 30010     (H3_MODEL)
 #   smoke            kernel registration check only
@@ -35,6 +41,10 @@ case "${1:-}" in
     shift; smoke
     [[ $# -gt 0 ]] || set -- dflash
     exec bash scripts/serve_qwen4_35b_a3b_v100.sh "$@" ;;
+  glimmer15)
+    shift; smoke
+    [[ $# -gt 0 ]] || set -- dflash
+    exec bash scripts/serve_muse_glimmer15_v100.sh "$@" ;;
   dsv41)
     shift; smoke
     exec bash scripts/serve_dsv41_v100.sh "$@" ;;
@@ -44,6 +54,9 @@ case "${1:-}" in
   sensenova)
     shift; smoke
     exec bash scripts/serve_sensenova_loop_v100.sh "$@" ;;
+  sophon)
+    shift; smoke
+    exec bash scripts/serve_sophon_realtime_v100.sh "$@" ;;
   h3)
     shift; smoke
     exec bash scripts/serve_minimax_h3_v100.sh "$@" ;;

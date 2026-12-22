@@ -44,13 +44,14 @@ log "Installing host compilers and build tools"
   build-essential ca-certificates cmake curl ffmpeg git g++-12 g++-14 jq libnuma-dev \
   libssl-dev ninja-build pkg-config wget
 
-# SGLang's Rust extensions use edition 2024 (rustc 1.85+); distro cargo is often
-# older, so fall back to a user-local rustup toolchain.
+# SGLang's Rust extensions are built with the toolchain rust/rust-toolchain.toml
+# pins (1.92) or a newer one; distro cargo is often older, so fall back to a
+# user-local rustup toolchain.
 [[ -f "$HOME/.cargo/env" ]] && . "$HOME/.cargo/env"
 # Without rustc the probe fails (127); under set -e that would end the script
 # before the rustup fallback below.
 rust_minor="$(rustc --version 2>/dev/null | sed -n 's/^rustc 1\.\([0-9]*\).*/\1/p' || true)"
-if [[ -z "$rust_minor" ]] || (( rust_minor < 85 )); then
+if [[ -z "$rust_minor" ]] || (( rust_minor < 92 )); then
   log "Installing a Rust toolchain with rustup"
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
     | sh -s -- -y --no-modify-path --profile minimal
@@ -144,7 +145,7 @@ python -m pip install --upgrade pip
 python -m pip install --no-deps -r "$REPO_ROOT/requirements.txt"
 # The Rust radix tree needs torch >= 2.11 and is optional (the Python tree is
 # the default backend).
-SGLANG_BUILD_RUST_EXTS=grpc,multimodal,server \
+SGLANG_BUILD_RUST_EXTS=multimodal,server \
   python -m pip install --no-deps --no-build-isolation -e "$REPO_ROOT/python"
 
 prepare_patched_repo() {

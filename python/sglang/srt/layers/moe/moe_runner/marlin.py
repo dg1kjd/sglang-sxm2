@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Optional
 
@@ -88,6 +89,54 @@ class MarlinMoeQuantInfo(MoeQuantInfo):
     w2_global_scale: Optional[torch.Tensor] = None
     w13_bias: Optional[torch.Tensor] = None
     w2_bias: Optional[torch.Tensor] = None
+    # ScalarType id of the weights; None infers it from weight_bits and scales.
+    quant_type_id: Optional[int] = None
+
+
+# Hidden sizes of the TP4 decode shapes above that the SM70 NVFP4 MoE prefill
+# op also serves: Qwen4-35B-A3B (Qwen3.8's 2560 not measured there yet).
+_SM70_NVFP4_PREFILL_HIDDEN = (2048,)
+
+
+@functools.cache
+def _sm70_nvfp4_moe_prefill_enabled() -> bool:
+    """SGLANG_OPT_SM70_NVFP4_MOE_PREFILL on an SM70 GPU (read once)."""
+    if not envs.SGLANG_OPT_SM70_NVFP4_MOE_PREFILL.get():
+        return False
+    from sglang.kernels.ops.moe.sm70_nvfp4_moe_prefill import (
+        sm70_nvfp4_moe_prefill_available,
+    )
+
+    return sm70_nvfp4_moe_prefill_available()
+
+
+def maybe_warmup_sm70_nvfp4_moe_prefill(layer: torch.nn.Module, top_k: int) -> None:
+    """Build and run the prefill op's kernels once at weight load, outside CUDA
+    graph capture, for a layer the dispatch above would send there."""
+    if not _sm70_nvfp4_moe_prefill_enabled():
+        return
+    w13, w2 = layer.w13_weight, layer.w2_weight
+    hidden = int(w2.shape[-1]) // 2
+    if hidden not in _SM70_NVFP4_PREFILL_HIDDEN:
+        return
+    from sglang.kernels.ops.moe.sm70_nvfp4_moe_prefill import (
+        sm70_nvfp4_moe_prefill_eligible,
+        sm70_nvfp4_moe_prefill_warmup,
+    )
+
+    x = torch.empty((1, hidden), dtype=torch.float16, device=w13.device)
+    ids = torch.zeros((1, top_k), dtype=torch.int32, device=w13.device)
+    wts = torch.zeros((1, top_k), dtype=torch.float32, device=w13.device)
+    args = (
+        w13,
+        w2,
+        layer.w13_weight_scale,
+        layer.w2_weight_scale,
+        layer.w13_scale2,
+        layer.w2_scale2,
+    )
+    if sm70_nvfp4_moe_prefill_eligible(x, *args, ids, wts):
+        sm70_nvfp4_moe_prefill_warmup(*args, top_k)
 
 
 @register_fused_func("none", "marlin")
@@ -98,7 +147,6 @@ def fused_experts_none_to_marlin(
 ) -> StandardCombineInput:
     from sglang.srt.layers.moe.fused_moe_triton.fused_marlin_moe import fused_marlin_moe
     from sglang.srt.layers.moe.token_dispatcher.standard import StandardCombineInput
-    from sglang.srt.layers.quantization.marlin_utils import marlin_make_workspace
 
     hidden_states = dispatch_output.hidden_states
     topk_output = dispatch_output.topk_output
@@ -137,11 +185,11 @@ def fused_experts_none_to_marlin(
         2560: (10, 512, (512, 160, 640), (512, 10, 5120)),
         2048: (8, 256, (256, 128, 512), (256, 8, 4096)),
     }.get(hidden_states.shape[-1])
-    use_sm70_nvfp4_decode = (
+    # The layer and call checks the decode kernels and the prefill op share.
+    sm70_nvfp4_tp4_layer = (
         sm70_nvfp4_decode_shape is not None
         and hidden_states.dtype == torch.float16
         and hidden_states.ndim == 2
-        and 1 <= num_rows <= max_decode_rows
         and tuple(topk_output.topk_ids.shape)
         == (hidden_states.shape[0], sm70_nvfp4_decode_shape[0])
         and tuple(quant_info.w13_qweight.shape) == sm70_nvfp4_decode_shape[2]
@@ -169,6 +217,10 @@ def fused_experts_none_to_marlin(
         and runner_config.gemm1_clamp_limit is None
         and runner_config.gate_up_input_scale == 1.0
         and runner_config.wide_output_scale == 1.0
+    )
+    use_sm70_nvfp4_decode = (
+        sm70_nvfp4_tp4_layer
+        and 1 <= num_rows <= max_decode_rows
         and (routed_scale is None or routed_scale == 1.0)
     )
     if use_sm70_nvfp4_decode:
@@ -188,6 +240,49 @@ def fused_experts_none_to_marlin(
                 quant_info.w2_global_scale,
                 topk_output.topk_ids.view(-1),
                 topk_output.topk_weights.view(-1),
+            )
+            return StandardCombineInput(hidden_states=output)
+
+    # Qwen4-35B-A3B at TP4, batches the decode kernels above do not take
+    # (prefill chunks, extend): one grouped HMMA GEMM per projection over the
+    # same Marlin packs, batch invariant. SGLANG_OPT_SM70_NVFP4_MOE_PREFILL.
+    if (
+        sm70_nvfp4_tp4_layer
+        and num_rows > max_decode_rows
+        and hidden_states.shape[1] in _SM70_NVFP4_PREFILL_HIDDEN
+        and quant_info.w13_g_idx is None
+        and quant_info.w2_g_idx is None
+        and _sm70_nvfp4_moe_prefill_enabled()
+    ):
+        from sglang.kernels.ops.moe.sm70_nvfp4_moe_prefill import (
+            sm70_nvfp4_moe_prefill,
+            sm70_nvfp4_moe_prefill_eligible,
+        )
+        from sglang.srt.layers import zero_copy_context
+
+        if sm70_nvfp4_moe_prefill_eligible(
+            hidden_states,
+            quant_info.w13_qweight,
+            quant_info.w2_qweight,
+            quant_info.w13_scales,
+            quant_info.w2_scales,
+            quant_info.w13_global_scale,
+            quant_info.w2_global_scale,
+            topk_output.topk_ids,
+            topk_output.topk_weights,
+        ):
+            output = sm70_nvfp4_moe_prefill(
+                hidden_states,
+                quant_info.w13_qweight,
+                quant_info.w2_qweight,
+                quant_info.w13_scales,
+                quant_info.w2_scales,
+                quant_info.w13_global_scale,
+                quant_info.w2_global_scale,
+                topk_output.topk_ids,
+                topk_output.topk_weights,
+                routed_scale,
+                out=zero_copy_context.get_moe_output(hidden_states),
             )
             return StandardCombineInput(hidden_states=output)
 
@@ -367,12 +462,6 @@ def fused_experts_none_to_marlin(
         )
         return StandardCombineInput(hidden_states=output)
 
-    if runner_config.apply_router_weight_on_input or runner_config.no_combine:
-        raise NotImplementedError(
-            "Marlin MoE runner does not implement apply_router_weight_on_input "
-            "or no_combine; fused_marlin_moe would need to scale the input rows by the "
-            "router weight / return uncombined per-expert outputs."
-        )
     # The alpha activation computes (up + 1), as Triton does, so beta 1.0 is exact.
     if runner_config.gemm1_beta not in (None, 1.0):
         raise NotImplementedError(
@@ -392,15 +481,13 @@ def fused_experts_none_to_marlin(
         assert runner_config.activation in {
             "silu",
             "situ",
-        }, f"Only gated SiLU/SiTU is supported, got {runner_config.activation}."
+            "gelu",
+            "gelu_tanh",
+        }, f"Only gated SiLU/SiTU/GELU is supported, got {runner_config.activation}."
     elif runner_config.activation not in {"silu", "relu2"}:
         raise ValueError(
             f"Unsupported Marlin MoE activation: {runner_config.activation}"
         )
-
-    # Use a per-call workspace so captured graphs cannot alias Marlin's
-    # inter-block reduction locks and deadlock during capture.
-    workspace = marlin_make_workspace(hidden_states.device, max_blocks_per_sm=4)
 
     marlin_hidden_states = hidden_states
     # Avoid aliasing the MoE input buffer until Marlin output semantics are
@@ -446,8 +533,11 @@ def fused_experts_none_to_marlin(
         w2_global_scale=quant_info.w2_global_scale,
         w1_bias=quant_info.w13_bias,
         w2_bias=quant_info.w2_bias,
-        workspace=workspace,
+        # None: fused_marlin_moe allocates a per-call workspace (so captured graphs
+        # cannot alias Marlin's inter-block reduction locks) only on the paths that use one.
+        workspace=None,
         num_bits=quant_info.weight_bits,
+        quant_type_id=quant_info.quant_type_id,
         is_k_full=quant_info.is_k_full,
         inplace=marlin_inplace,
         routed_scaling_factor=runner_config.routed_scaling_factor,
@@ -463,6 +553,7 @@ def fused_experts_none_to_marlin(
         wide_output_scale=runner_config.wide_output_scale,
         no_combine=runner_config.no_combine,
         no_combine_keep_router_weight=runner_config.no_combine_keep_router_weight,
+        apply_router_weight_on_input=runner_config.apply_router_weight_on_input,
     ).to(hidden_states.dtype)
 
     return StandardCombineInput(

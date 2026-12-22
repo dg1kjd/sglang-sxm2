@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sophon voice assistant</title>
+<style>
+  :root { color-scheme: light dark; --line: color-mix(in srgb, currentColor 18%, transparent); --me: #2f6fde; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 46rem; margin: 0 auto; padding: 1rem; }
+  header { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center; border-bottom: 1px solid var(--line); padding-bottom: .75rem; }
+  h1 { font-size: 1.1rem; margin: 0; flex: 1; }
+  button, select, input { font: inherit; padding: .4rem .8rem; border-radius: .5rem; border: 1px solid var(--line); background: transparent; color: inherit; }
+  button.on { background: #c0392b; color: #fff; border-color: transparent; }
+  #state { min-width: 8rem; }
+  #meter { height: 4px; margin: .5rem 0; background: var(--line); border-radius: 2px; overflow: hidden; }
+  #meter i { display: block; height: 100%; width: 0; background: var(--me); }
+  #chat { min-height: 50vh; }
+  .turn { margin: .6rem 0; white-space: pre-wrap; }
+  .turn.user { color: var(--me); }
+  .turn small { display: block; opacity: .6; }
+  form { display: flex; gap: .5rem; }
+  form input { flex: 1; min-width: 0; }
+  .hint { opacity: .7; font-size: .9rem; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Sophon voice assistant</h1>
+  <span id="state">not connected</span>
+  <select id="lang" aria-label="Language"><option value="en">English</option><option value="de">Deutsch</option><option value="zh">中文</option></select>
+  <button id="go">Start</button>
+</header>
+<div id="meter"><i></i></div>
+<div id="chat" aria-live="polite"></div>
+<form id="typed"><input id="text" placeholder="Or type a message" autocomplete="off" aria-label="Message" disabled><button id="sendb" disabled>Send</button></form>
+<p class="hint">Just talk; it answers when you have finished, and you can interrupt it. Headphones help: without them the microphone hears the reply.
+Browsers give a page the microphone only on <code>localhost</code> or over HTTPS, so from another computer open an SSH tunnel to this port.</p>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const LANGS = ["en", "de", "zh"], wanted = new URLSearchParams(location.search).get("lang") || document.documentElement.dataset.lang;
+if (LANGS.includes(wanted)) $("lang").value = wanted;
+let ws, ctx, mic, playing = [], playAt = 0, spoken = 0, current = {}, lastUser = null;
+
+function state(text) { $("state").textContent = text; }
+function turn(cls, text) {
+  const d = document.createElement("div"); d.className = "turn " + cls; d.textContent = text;
+  $("chat").appendChild(d); d.scrollIntoView({block: "end"}); return d;
+}
+function note(el, text) { const s = document.createElement("small"); s.textContent = text; el.appendChild(s); }
+function send(ev) { if (ws && ws.readyState === 1) ws.send(JSON.stringify(ev)); }
+function b64(bytes) { let s = ""; for (const b of bytes) s += String.fromCharCode(b); return btoa(s); }
+
+// Replies: 24 kHz mono pcm16, scheduled one after the other. An interruption drops what has not been heard yet.
+function play(delta) {
+  const raw = Uint8Array.from(atob(delta), c => c.charCodeAt(0)), pcm = new Int16Array(raw.buffer, 0, raw.length >> 1);
+  if (!pcm.length) return;
+  const buf = ctx.createBuffer(1, pcm.length, 24000), out = buf.getChannelData(0);
+  for (let i = 0; i < pcm.length; i++) out[i] = pcm[i] / 32768;
+  const src = ctx.createBufferSource(); src.buffer = buf; src.connect(ctx.destination);
+  playAt = Math.max(playAt, ctx.currentTime + 0.05); src.start(playAt); playAt += buf.duration;
+  playing.push(src); src.onended = () => { playing = playing.filter(x => x !== src); if (!playing.length) state("listening"); };
+  state("speaking");
+}
+function hush() { for (const s of playing) { s.onended = null; s.stop(); } playing = []; playAt = 0; }
+
+function onEvent(e) {
+  const id = e.response_id || (e.response && e.response.id);
+  if (e.type === "input_audio_buffer.speech_started") { hush(); state("listening"); }
+  else if (e.type === "conversation.item.input_audio_transcription.completed") {
+    if (lastUser && lastUser === $("chat").lastElementChild) lastUser.textContent = e.transcript;   // the turn went on: longer transcript
+    else lastUser = turn("user", e.transcript);
+  }
+  else if (e.type === "response.output_text.delta") { (current[id] ||= turn("sophon", "")).textContent += e.delta; current[id].scrollIntoView({block: "end"}); }
+  else if (e.type === "response.output_audio.delta") {
+    if (spoken) { $("state").title = "voice after " + ((performance.now() - spoken) / 1000).toFixed(1) + " s"; spoken = 0; }
+    play(e.delta);
+  }
+  else if (e.type === "response.done") { if (e.response.status !== "completed" && current[id]) note(current[id], e.response.status === "cancelled" ? "(interrupted)" : "(failed)"); delete current[id]; }
+  else if (e.type === "error") note(turn("sophon", ""), "error: " + ((e.error && e.error.message) || "unknown"));
+}
+
+async function start() {
+  state("asking for the microphone");
+  ctx = new AudioContext();
+  mic = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1}});
+  const code = "registerProcessor('mic', class extends AudioWorkletProcessor { process(i) { if (i[0][0]) this.port.postMessage(i[0][0].slice(0)); return true; } })";
+  const url = URL.createObjectURL(new Blob([code], {type: "text/javascript"}));
+  await ctx.audioWorklet.addModule(url); URL.revokeObjectURL(url);
+  const node = new AudioWorkletNode(ctx, "mic"); ctx.createMediaStreamSource(mic).connect(node);
+  // To 16 kHz: each output sample is the mean of the input samples it covers (a box filter against aliasing), 40 ms per message.
+  const step = ctx.sampleRate / 16000; let need = step, sum = 0, n = 0, out = [];
+  node.port.onmessage = m => {
+    let peak = 0;
+    for (const v of m.data) {
+      peak = Math.max(peak, Math.abs(v)); sum += v; n++;
+      if (--need <= 0) { need += step; out.push(Math.max(-1, Math.min(1, sum / n))); sum = 0; n = 0; }
+    }
+    $("meter").firstElementChild.style.width = Math.min(100, peak * 150) + "%";
+    if (peak > 0.05) spoken = performance.now();
+    if (out.length >= 640) { send({type: "input_audio_buffer.append", audio: b64(new Uint8Array(Int16Array.from(out, v => v * 32767).buffer))}); out = []; }
+  };
+  ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/v1/realtime");
+  ws.onopen = () => { send({type: "session.update", session: {extra_body: {language: $("lang").value}}}); state("listening"); $("text").disabled = $("sendb").disabled = false; };
+  ws.onmessage = m => onEvent(JSON.parse(m.data));
+  ws.onclose = () => stop("disconnected");
+  $("go").textContent = "Stop"; $("go").className = "on";
+}
+function stop(why) {
+  hush(); if (ws) { ws.onclose = null; ws.close(); ws = null; }
+  if (mic) { mic.getTracks().forEach(t => t.stop()); mic = null; }
+  if (ctx) { ctx.close(); ctx = null; }
+  current = {}; $("go").textContent = "Start"; $("go").className = ""; $("text").disabled = $("sendb").disabled = true; $("meter").firstElementChild.style.width = 0; state(why || "not connected");
+}
+$("go").onclick = () => ctx ? stop() : start().catch(e => stop(e.name === "NotAllowedError" ? "microphone refused" : String(e.message || e)));
+$("lang").onchange = () => send({type: "session.update", session: {extra_body: {language: $("lang").value}}});
+$("typed").onsubmit = ev => {
+  ev.preventDefault(); const text = $("text").value.trim(); if (!text) return;
+  hush(); lastUser = turn("user", text); $("text").value = "";
+  send({type: "conversation.item.create", item: {type: "message", role: "user", content: [{type: "input_text", text}]}}); send({type: "response.create"});
+};
+</script>
+</body>
+</html>

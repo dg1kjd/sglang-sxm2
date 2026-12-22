@@ -5,9 +5,11 @@
 #   docker compose -f docker/v100-compose.yaml up glm53
 #   docker compose -f docker/v100-compose.yaml up qwen38
 #   docker compose -f docker/v100-compose.yaml up qwen4
+#   docker compose -f docker/v100-compose.yaml up glimmer15
 #   docker compose -f docker/v100-compose.yaml up dsv41
 #   docker compose -f docker/v100-compose.yaml up hy4
 #   docker compose -f docker/v100-compose.yaml up sensenova
+#   docker compose -f docker/v100-compose.yaml up sophon      # and sophon-asr
 #   docker compose -f docker/v100-compose.yaml up h3
 #
 # Checkpoints live in MODELS_DIR (default ~/models), one directory per model
@@ -97,7 +99,7 @@ services:
       <<: *env
       # local-inference-lab's NVFP4 export; QWEN4_CHECKPOINT=Qwen4-35B-A3B serves Qwen's BF16 checkpoint.
       # The automatic download fetches the NVFP4 export for a directory name with NVFP4, else BF16.
-      QWEN4_MODEL: /models/${QWEN4_CHECKPOINT:-Qwen4-35B-A3B-NVFP4}
+      QWEN4_MODEL: /models/${QWEN4_CHECKPOINT:-Qwen4-35B-A3B-NVFP4-QAD}
       QWEN4_GPUS: ${QWEN4_GPUS:-0,1,2,3}
       # Empty means the script's default.
       QWEN4_VISION: ${QWEN4_VISION:-}
@@ -105,6 +107,22 @@ services:
       SGLANG_HICACHE_FILE_BACKEND_STORAGE_DIR: /root/.cache/hicache_storage
       SGLANG_CUSTOM_AR_ALLOW_PCIE: ${SGLANG_CUSTOM_AR_ALLOW_PCIE:-0}
       QWEN4_EXTRA_ARGS: ${QWEN4_EXTRA_ARGS:-}
+
+  glimmer15:
+    <<: *v100
+    profiles: [glimmer15]
+    # Meta's DFlash-2 draft (downloads next to the model); `command: [glimmer15, target]` runs without it.
+    command: [glimmer15, dflash]
+    environment:
+      <<: *env
+      GLIMMER_MODEL: /models/Muse-Glimmer-1.5-30B-NVFP4
+      # Empty means the script's default: 4 GPUs, the first four. GLIMMER_TP=2 runs on two.
+      GLIMMER_TP: ${GLIMMER_TP:-}
+      GLIMMER_GPUS: ${GLIMMER_GPUS:-}
+      GLIMMER_DFLASH_BLOCK: ${GLIMMER_DFLASH_BLOCK:-}
+      GLIMMER_MAX_RUNNING: ${GLIMMER_MAX_RUNNING:-}
+      GLIMMER_CONTEXT: ${GLIMMER_CONTEXT:-}
+      GLIMMER_EXTRA_ARGS: ${GLIMMER_EXTRA_ARGS:-}
 
   dsv41:
     <<: *v100
@@ -151,6 +169,34 @@ services:
       SENSENOVA_MAX_RUNNING: ${SENSENOVA_MAX_RUNNING:-}
       SENSENOVA_TOP_K: ${SENSENOVA_TOP_K:-}
       SENSENOVA_EXTRA_ARGS: ${SENSENOVA_EXTRA_ARGS:-}
+
+  # The thinker of Sophon-Realtime-v2-29B behind an OpenAI chat API on 127.0.0.1:8001. The talker
+  # and the realtime gateway are Sophon's own and not in this image.
+  sophon:
+    <<: *v100
+    profiles: [sophon]
+    command: [sophon, thinker]
+    environment:
+      <<: *env
+      # The 4-bit build; SOPHON_CHECKPOINT=Sophon-Realtime-v2-29B serves the fp16 checkpoint.
+      SOPHON_ROOT: /models/${SOPHON_CHECKPOINT:-Sophon-Realtime-v2-29B-4bit}
+      SOPHON_DFLASH_MODEL: /models/Qwen3.8-27B-DFlash2
+      SOPHON_GPUS: ${SOPHON_GPUS:-}
+      SOPHON_THINKER_HOST: ${SOPHON_THINKER_HOST:-}
+      SOPHON_THINKER_PORT: ${SOPHON_THINKER_PORT:-}
+      SOPHON_SPEC: ${SOPHON_SPEC:-}
+      SOPHON_IDENTITY: ${SOPHON_IDENTITY:-}
+      SOPHON_THINKER_EXTRA_ARGS: ${SOPHON_THINKER_EXTRA_ARGS:-}
+
+  sophon-asr:
+    <<: *v100
+    profiles: [sophon-asr]
+    command: [sophon, asr]
+    environment:
+      <<: *env
+      SOPHON_ASR_MODEL: /models/Qwen3-ASR-0.6B
+      SOPHON_ASR_GPU: ${SOPHON_ASR_GPU:-}
+      SOPHON_ASR_PORT: ${SOPHON_ASR_PORT:-}
 
   h3:
     <<: *v100

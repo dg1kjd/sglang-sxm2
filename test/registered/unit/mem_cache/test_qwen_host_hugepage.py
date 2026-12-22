@@ -20,6 +20,7 @@ from sglang.srt.mem_cache.host_hugepage import (
     set_qwen_host_hugepage_preference,
     try_alloc_pinned_1g_hugepage,
 )
+from sglang.srt.mem_cache.pool_host import base as pool_base
 from sglang.srt.mem_cache.pool_host.common import (
     HostTensorAllocator,
     alloc_with_host_register,
@@ -29,7 +30,7 @@ from sglang.srt.layers.vocab_parallel_embedding import (
     VocabParallelEmbeddingShardIndices,
 )
 from sglang.srt.models.qwen4_exp import Qwen4ExpPinnedHostEmbedding
-from sglang.srt.models.qwen4_exp_ple_table import allocate_ple_host_table
+from sglang.srt.layers.ple_host_table import allocate_ple_host_table
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -76,6 +77,81 @@ class TestHugepageNodeChoice(CustomTestCase):
             select_1g_hugepage_node(GIB + 1, gpu_node=None, free_by_node={1: 2}),
             1,
         )
+
+
+class TestHostMemoryCheck(CustomTestCase):
+    """The HiCache host-memory check charges hugepage mappings to the hugepages."""
+
+    def tearDown(self):
+        set_qwen_host_hugepage_preference(False)
+        super().tearDown()
+
+    def _check(self, lengths, *, free_pages, plain_gib, ranks=4):
+        set_qwen_host_hugepage_preference(False)
+        with (
+            mock.patch.object(
+                host_hugepage, "free_1g_pages_by_node", return_value=free_pages
+            ),
+            mock.patch.object(pool_base, "ranks_per_host", return_value=ranks),
+            mock.patch.object(
+                pool_base,
+                "available_host_memory_bytes",
+                return_value=plain_gib * ranks * GIB
+                + pool_base.HICACHE_HOST_MEMORY_RESERVE_BYTES,
+            ),
+            mock.patch.object(envs.SGLANG_QWEN_HOST_HUGETLB, "get", return_value=True),
+        ):
+            set_qwen_host_hugepage_preference(True)
+            need, have = pool_base.host_memory_preflight(
+                iter(lengths), HostTensorAllocator(), "cpu"
+            )
+        return need, have
+
+    def test_mapping_on_hugepages_needs_no_ordinary_memory(self):
+        # 18 GiB per rank with 1 GiB of ordinary memory left per rank.
+        need, have = self._check([18 * GIB], free_pages={0: 2, 1: 118}, plain_gib=1)
+        self.assertEqual(need, 18 * GIB)
+        self.assertLessEqual(need, have)
+
+    def test_each_rank_counts_on_its_share_only(self):
+        # 60 pages are 15 per rank: the 18 GiB mapping is charged to ordinary RAM.
+        need, have = self._check([18 * GIB], free_pages={1: 60}, plain_gib=1)
+        self.assertGreater(need, have)
+        need, have = self._check([18 * GIB], free_pages={1: 60}, plain_gib=20)
+        self.assertLessEqual(need, have)
+
+    def test_sub_page_mapping_stays_on_ordinary_memory(self):
+        need, have = self._check([4 * GIB, GIB // 2], free_pages={1: 190}, plain_gib=1)
+        self.assertEqual((need, have), (4 * GIB + GIB // 2, 5 * GIB))
+        need, have = self._check([4 * GIB, GIB // 2], free_pages={1: 190}, plain_gib=0)
+        self.assertGreater(need, have)
+
+    def test_pages_this_process_mapped_are_gone_from_its_share(self):
+        set_qwen_host_hugepage_preference(False)
+        with (
+            mock.patch.object(
+                host_hugepage, "free_1g_pages_by_node", return_value={1: 40}
+            ),
+            mock.patch.object(envs.SGLANG_QWEN_HOST_HUGETLB, "get", return_value=True),
+        ):
+            set_qwen_host_hugepage_preference(True)
+            with mock.patch.object(host_hugepage, "_pages_mapped", 6):
+                self.assertEqual(
+                    host_hugepage.lengths_on_ordinary_pages([5 * GIB], ranks=4),
+                    [5 * GIB],
+                )
+                self.assertEqual(
+                    host_hugepage.lengths_on_ordinary_pages([4 * GIB], ranks=4), []
+                )
+
+    def test_other_models_are_checked_as_before(self):
+        with mock.patch.object(
+            host_hugepage, "free_1g_pages_by_node", return_value={1: 190}
+        ):
+            self.assertEqual(
+                host_hugepage.lengths_on_ordinary_pages([18 * GIB], ranks=4),
+                [18 * GIB],
+            )
 
 
 class TestHugepageFallback(CustomTestCase):
@@ -149,7 +225,7 @@ class TestHugepageFallback(CustomTestCase):
         ordinary = torch.empty(2, dtype=torch.uint8)
         with (
             mock.patch(
-                "sglang.srt.models.qwen4_exp_ple_table.try_alloc_pinned_1g_hugepage",
+                "sglang.srt.layers.ple_host_table.try_alloc_pinned_1g_hugepage",
                 return_value=huge,
             ),
             mock.patch.object(torch, "empty", return_value=ordinary) as empty,
@@ -160,12 +236,12 @@ class TestHugepageFallback(CustomTestCase):
 
         with (
             mock.patch(
-                "sglang.srt.models.qwen4_exp_ple_table.try_alloc_pinned_1g_hugepage",
+                "sglang.srt.layers.ple_host_table.try_alloc_pinned_1g_hugepage",
                 return_value=None,
             ),
             mock.patch.object(torch.version, "cuda", "12.8"),
             mock.patch(
-                "sglang.srt.models.qwen4_exp_ple_table._alloc_cuda_host_table",
+                "sglang.srt.layers.ple_host_table._alloc_cuda_host_table",
                 return_value=ordinary,
             ) as exact_pin,
         ):

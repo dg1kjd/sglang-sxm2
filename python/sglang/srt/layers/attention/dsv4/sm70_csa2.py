@@ -320,8 +320,8 @@ def _capture_t(backend, st: Sm70Csa2State) -> int:
 def get_state(backend) -> Sm70Csa2State:
     st = getattr(backend, "_sm70_csa2", None)
     if st is None:
-        cap = getattr(backend, "max_context_len", None)
-        st = Sm70Csa2State(capacity=int(cap) if cap else _DEFAULT_CAPACITY)
+        # No default: a wrong capacity only shows once a prompt outgrows it.
+        st = Sm70Csa2State(capacity=int(backend.max_context_len))
         backend._sm70_csa2 = st
     return st
 

@@ -1,9 +1,8 @@
 # syntax=docker/dockerfile:1.7
 
-# sglang-sxm2 image for NVIDIA V100 (Volta, SM70). Serves GLM-5.3-Flash,
-# Qwen3.8-Flash-Next, DeepSeek-V4.1-Flash, Hy4-flash, SenseNova-Loop-9B and
-# MiniMax-H3 through the same scripts as a host install; see
-# docker/v100-compose.yaml for the usage.
+# sglang-sxm2 image for NVIDIA V100 (Volta, SM70). Serves every model of the
+# README (docker/v100-entrypoint.sh lists them) through the same scripts as a
+# host install; see docker/v100-compose.yaml for the usage.
 # Expensive native builds are separate layers, so a later validation failure
 # never invalidates completed FlashInfer, sglang-kernel, or Marlin compilation.
 FROM nvidia/cuda:12.8.1-devel-ubuntu24.04 AS base
@@ -129,7 +128,7 @@ RUN --mount=type=cache,target=/opt/deps/marlin-v100,sharing=locked \
 COPY python /opt/sglang/python
 # The Rust radix tree needs torch >= 2.11 and is optional (the Python tree is
 # the default backend), so build only the other extensions.
-ENV SGLANG_BUILD_RUST_EXTS=grpc,multimodal,server
+ENV SGLANG_BUILD_RUST_EXTS=multimodal,server
 RUN --mount=type=bind,source=rust,target=/mnt/rust,ro \
     --mount=type=bind,source=proto,target=/mnt/proto,ro \
     --mount=type=cache,target=/root/.cache/pip,sharing=locked \
@@ -162,7 +161,6 @@ turbomind = marlin_dir / "_sm70_turbomind_v100.so"
 pkg = Path("/opt/sglang/python")
 for module in (
     "sglang.srt.rust_extensions._server",
-    "sglang.srt.rust_extensions._grpc",
     "sglang.srt.rust_extensions._multimodal",
 ):
     *parent, name = module.split(".")
@@ -231,6 +229,7 @@ COPY scripts/smoke_v100.sh \
      scripts/fetch_weights_v100.py \
      scripts/v100_weights.json \
      /opt/sglang/scripts/
+COPY scripts/sophon/warmup_thinker.py /opt/sglang/scripts/sophon/
 COPY docker/v100-entrypoint.sh /usr/local/bin/v100-entrypoint
 # Fails the build when the entrypoint names a script the image lacks.
 RUN chmod +x /opt/sglang/scripts/*.sh /usr/local/bin/v100-entrypoint \
@@ -238,7 +237,7 @@ RUN chmod +x /opt/sglang/scripts/*.sh /usr/local/bin/v100-entrypoint \
        | while read -r s; do test -f "/opt/sglang/$s" || { echo "missing $s" >&2; exit 1; }; done
 
 WORKDIR /opt/sglang
-# Language models on 11435, MiniMax-H3 on 30010.
+# Language models on 11435, MiniMax-H3 on 30010. Sophon's thinker and recognizer bind 127.0.0.1:8001 and 8004.
 EXPOSE 11435 30010
 
 ENTRYPOINT ["/usr/local/bin/v100-entrypoint"]

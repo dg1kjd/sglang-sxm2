@@ -7,7 +7,8 @@ from unittest import mock
 
 import torch
 
-from sglang.srt.managers.schedule_batch import FINISH_ABORT, FINISH_LENGTH, ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.req_types import FINISH_ABORT, FINISH_LENGTH
 from sglang.srt.managers.scheduler_components.pool_stats_observer import (
     kv_private_tokens,
 )
@@ -18,6 +19,7 @@ from sglang.srt.mem_cache.radix_cache import RadixKey
 from sglang.srt.mem_cache.sticky_last_sequence import StickyLastSequenceCache
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
+from sglang.test.unified_allocator_fixtures import setup_allocator_context
 
 register_cpu_ci(est_time=8, suite="base-a-test-cpu")
 
@@ -171,6 +173,11 @@ def _key(ids, extra_key=None, cache_salt=None, limit=None):
 
 
 class TestStickyLastSequence(CustomTestCase):
+    def setUp(self):
+        super().setUp()
+        # checkpoint_kv_cache reads the disagg config namespace.
+        setup_allocator_context()
+
     def _make(self, page_size=1, row_len=128):
         req_to_token = torch.arange(row_len, dtype=torch.int32).reshape(1, row_len)
         pool = _FakeReqToTokenPool(req_to_token)

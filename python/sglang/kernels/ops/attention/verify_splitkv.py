@@ -47,6 +47,8 @@ _MIN_BLOCK_KV = 32
 _IS_HIP = is_hip()
 _AMD_LAUNCH_KWARGS = {"waves_per_eu": 4, "matrix_instr_nonkdim": 16} if _IS_HIP else {}
 
+_FP8_KV_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
+
 # Block-size config keyed on head_dim. The (BLOCK_N, num_warps) tile that best
 # hides latency depends on head_dim: at head_dim=256 (Qwen3 family) a narrower
 # BLOCK_N with more warps wins, since the 256-wide QK/PV tiles are register
@@ -774,6 +776,14 @@ def can_handle(
     if xai_temperature_len is not None and xai_temperature_len > 0:
         return False
     if not is_causal:
+        return False
+    # Triton on sm7x has no fp8 dot operand (the launch would not compile);
+    # extend_attention_fwd decodes an fp8 cache there itself.
+    if (
+        k_buffer.dtype in _FP8_KV_DTYPES
+        and not _IS_HIP
+        and torch.cuda.get_device_capability(k_buffer.device)[0] == 7
+    ):
         return False
     # q layout must be [tokens, H_Q, D]; head dims handled by power-of-2 pad.
     if q_extend.dim() != 3 or k_extend.dim() != 3 or v_extend.dim() != 3:

@@ -10,11 +10,17 @@ so Volta loads the payload as uint8, converts e4m3fn in software, and stores
 fp16.
 """
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 
 from sglang.kernels.arch import current_arch
+from sglang.kernels.ops.quantization.fp8_bytes import (
+    e4m3_from_byte,
+    fp8_loads_from_bytes,
+)
 
 # e8m0 has no zero: the exponent byte 0 encodes 2**-127.
 _E8M0_ZERO = 2.0**-127
@@ -31,6 +37,7 @@ def _dequant_rows(
     BLK: tl.constexpr,
     E8M0_ZERO: tl.constexpr,
     MXFP4: tl.constexpr,
+    FP8_FROM_BYTES: tl.constexpr,
 ):
     # Dequantized fp32 values at columns `offs` of table rows `row`, whose payload
     # and e8m0 scales start at byte addresses `w_base` and `s_base`. MXFP4 rows
@@ -48,26 +55,20 @@ def _dequant_rows(
         bits = tl.where(m >= 2, (m + 252) << 22, m * (252 << 22))
         # Set the sign bit: before Triton 3.8, -x is 0 - x, which turns -0 into +0.
         vals = (bits | ((nib & 0x8) << 28)).to(tl.float32, bitcast=True)
-    else:
-        # SM70 Triton's fp8e4nv is unsupported; uint8 + software e4m3fn matches
-        # torch.float() of float8_e4m3fn (including denorms: man * 2**-9).
-        raw = tl.load(
-            w_base.to(tl.pointer_type(tl.uint8)) + row * DIM + offs,
-            mask=mask,
-            other=0,
-        ).to(tl.int32)
-        sign = (raw >> 7) & 1
-        exp = (raw >> 3) & 0xF
-        man = raw & 7
-        denorm = man.to(tl.float32) * (2.0**-9)
-        norm = (1.0 + man.to(tl.float32) * 0.125) * tl.math.exp2(
-            exp.to(tl.float32) - 7.0
+    elif FP8_FROM_BYTES:
+        vals = e4m3_from_byte(
+            tl.load(
+                w_base.to(tl.pointer_type(tl.uint8)) + row * DIM + offs,
+                mask=mask,
+                other=0,
+            )
         )
-        vals = tl.where(exp == 0, denorm, norm)
-        vals = tl.where((exp == 0) & (man == 0), 0.0, vals)
-        # e4m3fn: exp=15, man=7 is NaN (no Inf).
-        vals = tl.where((exp == 15) & (man == 7), float("nan"), vals)
-        vals = tl.where(sign == 1, -vals, vals)
+    else:
+        vals = tl.load(
+            w_base.to(tl.pointer_type(tl.float8e4nv)) + row * DIM + offs,
+            mask=mask,
+            other=0.0,
+        ).to(tl.float32)
     exps = tl.load(
         s_base.to(tl.pointer_type(tl.uint8)) + row * (DIM // BLK) + offs // BLK,
         mask=mask,
@@ -90,7 +91,7 @@ def unpack_mxfp4_rows(packed: torch.Tensor) -> torch.Tensor:
 
 
 @triton.jit
-def _engram_gather_kernel(
+def _engram_gather(
     w_ptr,
     s_ptr,
     ids_ptr,
@@ -106,9 +107,11 @@ def _engram_gather_kernel(
     OUT_BF16: tl.constexpr,
     HAS_DST: tl.constexpr,
     MXFP4: tl.constexpr,
+    FP8_FROM_BYTES: tl.constexpr,
 ):
-    # ROWS rows per program, so the dependent loads of a row (id, payload,
-    # scales) overlap with those of the program's other rows.
+    # The body of both gather kernels below. ROWS rows per program, so the
+    # dependent loads of a row (id, payload, scales) overlap with those of the
+    # program's other rows.
     row = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
     valid = row < n
     idx = tl.load(ids_ptr + row, mask=valid, other=0).to(tl.int64)
@@ -128,6 +131,7 @@ def _engram_gather_kernel(
         BLK,
         E8M0_ZERO,
         MXFP4,
+        FP8_FROM_BYTES,
     )
     out = tl.where(owned[:, None], vals, 0.0)
     if OUT_BF16:
@@ -146,6 +150,93 @@ def _engram_gather_kernel(
 
 def _sm70_gather() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 7
+
+
+# Two kernels with the same arguments, so the native fp8 launch binds exactly
+# what it did before the byte path existed: no extra argument or constexpr.
+@triton.jit
+def _engram_gather_kernel(
+    w_ptr,
+    s_ptr,
+    ids_ptr,
+    dst_ptr,
+    out_ptr,
+    row_lo,
+    row_hi,
+    n,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    ROWS: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+    OUT_BF16: tl.constexpr,
+    HAS_DST: tl.constexpr,
+    MXFP4: tl.constexpr,
+):
+    _engram_gather(
+        w_ptr,
+        s_ptr,
+        ids_ptr,
+        dst_ptr,
+        out_ptr,
+        row_lo,
+        row_hi,
+        n,
+        DIM,
+        BLK,
+        ROWS,
+        E8M0_ZERO,
+        OUT_BF16,
+        HAS_DST,
+        MXFP4,
+        False,
+    )
+
+
+@triton.jit
+def _engram_gather_bytes_kernel(
+    w_ptr,
+    s_ptr,
+    ids_ptr,
+    dst_ptr,
+    out_ptr,
+    row_lo,
+    row_hi,
+    n,
+    DIM: tl.constexpr,
+    BLK: tl.constexpr,
+    ROWS: tl.constexpr,
+    E8M0_ZERO: tl.constexpr,
+    OUT_BF16: tl.constexpr,
+    HAS_DST: tl.constexpr,
+    MXFP4: tl.constexpr,
+):
+    # GPUs without FP8 types (before SM89): e4m3 rows are decoded from bytes.
+    _engram_gather(
+        w_ptr,
+        s_ptr,
+        ids_ptr,
+        dst_ptr,
+        out_ptr,
+        row_lo,
+        row_hi,
+        n,
+        DIM,
+        BLK,
+        ROWS,
+        E8M0_ZERO,
+        OUT_BF16,
+        HAS_DST,
+        MXFP4,
+        True,
+    )
+
+
+@functools.cache
+def _gather_kernel() -> triton.JITFunction:
+    """The local gather's kernel, picked once: bytes before SM89."""
+    if fp8_loads_from_bytes():
+        return _engram_gather_bytes_kernel
+    return _engram_gather_kernel
 
 
 def _gather_rows_per_program() -> int:
@@ -193,7 +284,7 @@ def engram_gather(
         if sort_ids:
             ids, dst = torch.sort(ids)
         rows = _gather_rows_per_program()
-        _engram_gather_kernel[(triton.cdiv(n, rows),)](
+        _gather_kernel()[(triton.cdiv(n, rows),)](
             weight_ptr,
             scale_ptr,
             ids,

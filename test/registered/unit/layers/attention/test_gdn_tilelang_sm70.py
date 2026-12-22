@@ -308,3 +308,184 @@ def test_tilelang_recurrent_gdn_writes_chunk_entry_checkpoints():
         rtol=2e-4,
         atol=6e-5,
     )
+
+
+@pytest.mark.parametrize("store_checkpoints", [False, True])
+@pytest.mark.parametrize("state_dtype", [torch.float16, torch.float32])
+def test_hmma_chunked_gdn_matches_tilelang_through_dispatch(
+    store_checkpoints, state_dtype
+):
+    """SGLANG_OPT_SM70_GDN_CHUNK_HMMA=1 routes packed_chunked_gdn_sm70 to the HMMA
+    kernels: the same bits as the TileLang pair for real sequences, zero output rows
+    for a padding sequence (slot -1), and its pool slot untouched."""
+    pytest.importorskip("tilelang")
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.linear.kernels import gdn_chunked_tilelang as gdn
+
+    (
+        mixed_qkv,
+        gate_a,
+        gate_b,
+        a_log,
+        dt_bias,
+        _,
+        _,
+        initial_state,
+    ) = _inputs([503, 77, 521], state_dtype, value_heads=8)
+    cu_seqlens = torch.tensor([0, 503, 580, 1101], device="cuda", dtype=torch.int32)
+    state_indices = torch.tensor([3, -1, 1], device="cuda", dtype=torch.int32)
+    results = {}
+    for hmma in (False, True):
+        state = initial_state.clone()
+        with envs.SGLANG_OPT_SM70_GDN_CHUNK_HMMA.override(hmma):
+            gdn._chunk_hmma_enabled.cache_clear()
+            try:
+                output, checkpoints = gdn.packed_chunked_gdn_sm70(
+                    mixed_qkv,
+                    gate_a,
+                    gate_b,
+                    q_heads=4,
+                    value_heads=8,
+                    a_log=a_log,
+                    dt_bias=dt_bias,
+                    scale=128**-0.5,
+                    state=state,
+                    state_indices=state_indices,
+                    cu_seqlens=cu_seqlens,
+                    store_checkpoints=store_checkpoints,
+                )
+            finally:
+                gdn._chunk_hmma_enabled.cache_clear()
+        results[hmma] = (output, checkpoints, state)
+
+    out_tl, ckpt_tl, state_tl = results[False]
+    out_hm, ckpt_hm, state_hm = results[True]
+    real = torch.cat([torch.arange(0, 503), torch.arange(580, 1101)]).cuda()
+    assert torch.equal(out_hm[:, real], out_tl[:, real])
+    assert torch.count_nonzero(out_hm[:, 503:580]) == 0
+    assert torch.equal(state_hm, state_tl)
+    assert torch.equal(state_hm[[0, 2, 4]], initial_state[[0, 2, 4]])
+    if store_checkpoints:
+        # Chunks 0-7 and 10-18 belong to the real sequences (8 + 2 + 9 chunks).
+        keep = torch.tensor([*range(0, 8), *range(10, 19)]).cuda()
+        assert ckpt_hm.shape == ckpt_tl.shape == (1, 19, 8, 128, 128)
+        assert torch.equal(ckpt_hm[:, keep], ckpt_tl[:, keep])
+    else:
+        assert ckpt_hm is None and ckpt_tl is None
+
+
+def test_gdn_capture_replays_the_engine_call(tmp_path):
+    """The dev capture hook (SGLANG_DEBUG_GDN_CAPTURE_*) saves the second chunked call
+    of a layer; the replay loader rebuilds it and the TileLang pair reproduces the
+    engine call's output and final state bit for bit."""
+    pytest.importorskip("tilelang")
+    import importlib.util
+    import pathlib
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.linear.kernels import gdn_capture
+    from sglang.srt.layers.attention.linear.kernels.gdn_tilelang import (
+        TileLangGDNKernel,
+    )
+    from sglang.test.kernels import gdn_chunk_prefill as G
+
+    replay_path = (
+        pathlib.Path(__file__).resolve().parents[4]
+        / "manual/kernels/attention/replay_sm70_gdn_capture.py"
+    )
+    spec = importlib.util.spec_from_file_location("gdn_replay", replay_path)
+    replay = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(replay)
+
+    (
+        mixed_qkv,
+        gate_a,
+        gate_b,
+        a_log,
+        dt_bias,
+        cu_seqlens,
+        state_indices,
+        initial_state,
+    ) = _inputs([600, 77], torch.float16, value_heads=8)
+    state = initial_state.clone()
+    kernel = TileLangGDNKernel()
+    outputs, states = [], []
+    with (
+        envs.SGLANG_DEBUG_GDN_CAPTURE_DIR.override(str(tmp_path)),
+        envs.SGLANG_DEBUG_GDN_CAPTURE_LAYERS.override("5"),
+        envs.SGLANG_DEBUG_GDN_CAPTURE_CALLS.override("1"),
+        envs.SGLANG_DEBUG_GDN_CAPTURE_MIN_TOKENS.override(512),
+    ):
+        gdn_capture._settings.cache_clear()
+        gdn_capture._calls.clear()
+        try:
+            for layer_id in (5, 6, 5):  # layer 5: calls 0 and 1; layer 6 not listed
+                states.append(state.clone())
+                out, _, _ = kernel.packed_extend(
+                    mixed_qkv,
+                    gate_a,
+                    gate_b,
+                    A_log=a_log,
+                    dt_bias=dt_bias,
+                    scale=128**-0.5,
+                    ssm_states=state,
+                    cache_indices=state_indices,
+                    query_start_loc=cu_seqlens,
+                    layer_id=layer_id,
+                )
+                outputs.append(out)
+        finally:
+            gdn_capture._settings.cache_clear()
+            gdn_capture._calls.clear()
+
+    files = sorted(tmp_path.iterdir())
+    assert [f.name for f in files] == ["gdn_tp0_layer005_call001_t677.pt"]
+    case = replay.load_case(str(files[0]))
+    assert case.lengths == [600, 77] and case.value_heads == 8
+    slots = state_indices.long()
+    assert torch.equal(case.initial_state, states[2][slots])
+    replayed = G.run_tilelang(case, G.prepare(case))
+    assert torch.equal(replayed["output"], outputs[2])
+    assert torch.equal(replayed["state"][[0, 1]], state[slots])
+
+
+def test_request_count_and_slot_count_share_one_kernel():
+    """One build serves every batch size and state pool; a batch gives the bits of its
+    requests run alone."""
+    pytest.importorskip("tilelang")
+    from sglang.srt.layers.attention.linear.kernels import gdn_chunked_tilelang as gdn
+
+    mixed_qkv, gate_a, gate_b, a_log, dt_bias, _, _, initial_state = _inputs([60])
+
+    def run(lengths, slots, state):
+        total = sum(lengths)
+        output, _ = gdn.packed_recurrent_gdn_sm70(
+            mixed_qkv[:total].contiguous(),
+            gate_a[:total].contiguous(),
+            gate_b[:total].contiguous(),
+            q_heads=4,
+            value_heads=12,
+            a_log=a_log,
+            dt_bias=dt_bias,
+            scale=128**-0.5,
+            state=state,
+            state_indices=torch.tensor(slots, device="cuda", dtype=torch.int32),
+            cu_seqlens=torch.tensor(
+                [0, *torch.tensor(lengths).cumsum(0).tolist()],
+                device="cuda",
+                dtype=torch.int32,
+            ),
+        )
+        return output
+
+    alone = initial_state.clone()
+    first = run([20], [3], alone)
+    builds = gdn._get_packed_recurrent.cache_info().misses
+
+    larger_pool = torch.cat([initial_state, initial_state])
+    batch = run([20, 17, 23], [3, 1, 9], larger_pool)
+
+    assert gdn._get_packed_recurrent.cache_info().misses == builds
+    torch.testing.assert_close(batch[:, :20], first, rtol=0, atol=0)
+    torch.testing.assert_close(larger_pool[3], alone[3], rtol=0, atol=0)
+    torch.testing.assert_close(larger_pool[2], initial_state[2], rtol=0, atol=0)

@@ -195,7 +195,7 @@ inline void spill_join(tvm::ffi::TensorView output) {
       spill_join_kernel, static_cast<fp16_t*>(output.data_ptr()), dsv41_spill_mbox_dev, t, h);
 }
 
-inline void host_gemv_start(tvm::ffi::TensorView n_threads) {
+inline void host_gemv_start(tvm::ffi::TensorView n_threads, double swiglu_limit) {
   using namespace host;
   SymbolicSize one = {"one"};
   SymbolicDevice cpu;
@@ -227,7 +227,7 @@ inline void host_gemv_start(tvm::ffi::TensorView n_threads) {
   }
   dsv41_spill_mbox_host = host;
   dsv41_spill_mbox_dev = dev;
-  dsv41_host_workers_start(n);
+  dsv41_host_workers_start(n, static_cast<float>(swiglu_limit));
 }
 
 inline void host_gemv_stop(tvm::ffi::TensorView unused) {
@@ -254,7 +254,8 @@ inline void host_mxfp4_moe_expert(tvm::ffi::TensorView x,
                                   tvm::ffi::TensorView w2,
                                   tvm::ffi::TensorView s2,
                                   tvm::ffi::TensorView y,
-                                  tvm::ffi::TensorView weight) {
+                                  tvm::ffi::TensorView weight,
+                                  double swiglu_limit) {
   using namespace host;
   SymbolicDevice cpu;
   cpu.set_options<kDLCPU>();
@@ -293,6 +294,7 @@ inline void host_mxfp4_moe_expert(tvm::ffi::TensorView x,
                                 static_cast<const uint32_t*>(w2.data_ptr()),
                                 static_cast<const uint8_t*>(s2.data_ptr()),
                                 *static_cast<const float*>(weight.data_ptr()),
+                                static_cast<float>(swiglu_limit),
                                 reinterpret_cast<uint16_t*>(y.data_ptr()));
 }
 

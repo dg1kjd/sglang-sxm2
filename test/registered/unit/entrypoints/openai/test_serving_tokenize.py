@@ -25,7 +25,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
-register_cpu_ci(est_time=10, suite="base-a-test-cpu")
+register_cpu_ci(est_time=2, suite="base-a-test-cpu")
 
 WORDS = ["[UNK]", "<bos>", "<user>", "<assistant>", "</s>", "call", "lookup", "Paris"]
 WORDS += ["hi", "hello"]
@@ -85,6 +85,7 @@ class TestTokenizeFormattingOptions(CustomTestCase):
         # V100 port: the chat handler reads the prompt segment encoder.
         tm.segment_encoder = None
         tm.preferred_sampling_params = None
+        tm.mm_processor = None
         tm.model_config = Mock(is_multimodal=multimodal, context_len=4096)
         tm.model_config.get_default_sampling_params.return_value = {}
         tm.model_config.hf_config = Mock(architectures=["LlamaForCausalLM"])

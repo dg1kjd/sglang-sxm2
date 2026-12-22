@@ -262,6 +262,8 @@ class TestVerifySplitKV(CustomTestCase):
 
     def test_numerics_with_sinks_fp8_kv(self):
         # The same shape with an fp8 (e4m3) KV cache, as gpt-oss is usually served.
+        if torch.cuda.get_device_capability()[0] == 7:
+            self.skipTest("sm7x falls back to extend_attention_fwd for an fp8 cache")
         prefix_lens = [7500, 8192]
         self._run_parity(
             prefix_lens,
@@ -368,6 +370,18 @@ class TestVerifySplitKV(CustomTestCase):
                 q, k, v, kb, vb, qo, kvp, kvi, None, True, None, mle, logit_cap=30.0
             )
         )
+
+    def test_fallback_fp8_cache_on_sm7x(self):
+        # Triton has no fp8 dot operand on sm7x: extend_attention_fwd serves it.
+        if torch.cuda.get_device_capability()[0] != 7:
+            self.skipTest("sm7x only")
+        for dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+            q, k, v, kb, vb, qo, kvp, kvi, mle = _build_verify_inputs(
+                [512, 512], 4, 16, 2, 256, 256, torch.bfloat16, "cuda", dtype
+            )
+            self.assertFalse(
+                can_handle(q, k, v, kb, vb, qo, kvp, kvi, None, True, None, mle)
+            )
 
     def test_fallback_ragged_extend(self):
         # q rows (bs*l_ext) inconsistent with the claimed max_len_extend -> reject.

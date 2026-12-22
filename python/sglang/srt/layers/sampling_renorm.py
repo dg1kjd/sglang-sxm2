@@ -20,12 +20,13 @@ contract (a name is ``None`` where the platform has no kernel).
 from __future__ import annotations
 
 import inspect
-from typing import Optional, Union
+from typing import Callable, Optional, Union
 
 import torch
 
 from sglang.kernels.ops.sampling import renorm as _platform
 from sglang.srt.runtime_context import get_exec, get_parallel
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
 
 try:
     import flashinfer.sampling as _flashinfer_sampling
@@ -76,6 +77,28 @@ def top_k_renorm_may_differ_across_ranks() -> bool:
     )
 
 
+def request_top_p_renorm(
+    probs: torch.Tensor,
+    top_ps: torch.Tensor,
+    sampling_info: object,
+    renorm: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
+    *,
+    capture_indices: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    if not isinstance(sampling_info, SamplingBatchInfo):
+        return renorm(probs, top_ps)
+    rows = sampling_info.request_filtered_rows
+    if rows is None:
+        return renorm(probs, top_ps)
+    mask = torch.zeros_like(sampling_info.top_ps, dtype=torch.bool)
+    mask.index_fill_(0, rows, True)
+    if capture_indices is not None:
+        mask = mask.index_select(0, capture_indices)
+    elif probs.shape[0] != mask.shape[0]:
+        mask = mask.repeat_interleave(probs.shape[0] // mask.shape[0])
+    return torch.where(mask.view(-1, 1), probs, renorm(probs, top_ps))
+
+
 def _top_p_renorm_prob(
     probs: torch.Tensor,
     top_p: Union[torch.Tensor, float],
@@ -124,6 +147,7 @@ top_k_renorm_prob = (
 __all__ = [
     "min_p_renorm_prob",
     "renorm_deterministic",
+    "request_top_p_renorm",
     "top_k_renorm_prob",
     "top_p_renorm_prob",
 ]

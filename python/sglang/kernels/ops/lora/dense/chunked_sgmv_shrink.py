@@ -3,6 +3,7 @@ import triton
 import triton.language as tl
 
 from sglang.kernels.ops.lora.dense.lora_tuning_config import get_lora_shrink_config
+from sglang.kernels.ops.lora.dense.sm70_csgmv_shrink import sm70_csgmv_shrink
 from sglang.srt.environ import envs
 from sglang.srt.lora.utils import LoRABatchInfo, csgmv_segment_grid_size
 from sglang.srt.utils import cached_triton_kernel
@@ -286,6 +287,14 @@ def chunked_sgmv_lora_shrink_forward(
     assert weights.is_contiguous()
     assert len(x.shape) == 2
     assert len(weights.shape) == 3
+
+    # Volta has no tensor-core tl.dot, so fp16 shrinks run on the SM70 HMMA
+    # kernel (None outside its coverage, see its module).
+    # An explicit split_k request keeps the Triton split-K kernel.
+    if split_k is None:
+        output = sm70_csgmv_shrink(x, weights, batch_info, num_slices)
+        if output is not None:
+            return output
 
     # Block shapes — use auto-tuned config if available, else defaults
     BLOCK_M = batch_info.max_len

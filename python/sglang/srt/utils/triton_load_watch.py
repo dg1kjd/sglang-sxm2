@@ -8,9 +8,12 @@ mark consumes the rest during early serving — so a specialization first used
 mid-serving (e.g. a new adaptive speculative draft length, or a rare batch-size
 bucket) can die in ``cuModuleLoadData`` with CUDA OOM, minutes or hours in.
 
-Once ``mark_serving_started()`` has been called, this module warns when an
-uncached Triton compilation takes at least one second or a device-load starts
-with less than 1 GiB of free device memory. Set
+Once ``mark_serving_started()`` has been called, a device-load that starts with
+less than 1 GiB of free device memory first returns the memory the torch
+allocator only holds as cache: one very long prefill can leave a few hundred MiB
+or less outside of it, and a kernel's first launch may need more than that for
+its code and local memory. The module warns when that was not enough, and when an
+uncached Triton compilation takes at least one second. Set
 ``SGLANG_CRASH_ON_TRITON_LOAD_AFTER_READY=1`` to raise on every late load
 instead — for CI recipes that assert full startup warmup coverage. The hooks
 only run for compilation and first-use loads, so steady-state cost is zero.
@@ -91,20 +94,40 @@ def _on_compilation(*, src, metadata, metadata_group, times, cache_hit) -> None:
     )
 
 
+def _free_device_memory_gb() -> float | None:
+    if not torch.cuda.is_available():
+        return None
+    try:
+        return get_available_gpu_memory(
+            "cuda", torch.cuda.current_device(), empty_cache=False
+        )
+    except RuntimeError:
+        logger.debug("Unable to query free device memory", exc_info=True)
+        return None
+
+
 def _on_kernel_load(module, function, name, metadata_group, hash) -> None:
     if not _serving_started:
         return
 
-    free_gb = None
-    if torch.cuda.is_available():
-        try:
-            free_gb = get_available_gpu_memory(
-                "cuda", torch.cuda.current_device(), empty_cache=False
-            )
-        except RuntimeError:
-            logger.debug("Unable to query free device memory", exc_info=True)
-
     should_crash = envs.SGLANG_CRASH_ON_TRITON_LOAD_AFTER_READY.get()
+    free_gb = _free_device_memory_gb()
+    if (
+        not should_crash
+        and free_gb is not None
+        and free_gb < envs.SGLANG_TRITON_LOAD_WARNING_THRESHOLD_GB.get()
+        and not torch.cuda.is_current_stream_capturing()
+    ):
+        torch.cuda.empty_cache()
+        before_gb, free_gb = free_gb, _free_device_memory_gb()
+        logger.info(
+            "Triton kernel '%s' loads for the first time with %.2f GiB of free "
+            "device memory; released torch's cached memory, now %s GiB free.",
+            name,
+            before_gb,
+            "unknown" if free_gb is None else f"{free_gb:.2f}",
+        )
+
     if not should_crash and (
         free_gb is None or free_gb >= envs.SGLANG_TRITON_LOAD_WARNING_THRESHOLD_GB.get()
     ):

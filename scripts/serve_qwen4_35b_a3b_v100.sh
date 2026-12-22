@@ -22,6 +22,9 @@
 #   QWEN4_PREFILL_GRAPHS=1/0             (default 1 for NVFP4 exports, 0 for BF16)
 #   QWEN4_MAMBA_SLOTS=64/20              (recurrent-state slots on the GPU; 64 for NVFP4 exports, 20 for BF16)
 #   QWEN4_SP=1/0                         (prefill sequence parallelism; default 1 for NVFP4 exports)
+#   QWEN4_MOE_PREFILL=1                  (NVFP4 exports: routed experts of every batch over 4 rows (16 in
+#                                         verify / draft extend) on the SM70 grouped kernel: prefill, extend,
+#                                         decode of 5+ requests, dflash verify of 3+; 0 = Marlin)
 #   QWEN4_VISION=1                       (0 serves text only)
 #   QWEN4_DFLASH_MODEL=/path/to/Qwen4-35B-A3B-Dflash2  (dflash mode; default: next to QWEN4_MODEL)
 #   QWEN4_DFLASH_BLOCK=8                 (dflash mode: tokens verified per step, 2-8)
@@ -93,6 +96,9 @@ export SGLANG_SM70_FORCE_FP16=1
 # before launch to select the previous implementation for comparisons.
 export SGLANG_SM70_DENSE_GEMV="${SGLANG_SM70_DENSE_GEMV:-1}"
 export SGLANG_SM70_QWEN_FUSIONS="${SGLANG_SM70_QWEN_FUSIONS:-1}"
+# GDN prefill chunks on the hand-written tensor-core kernels: the same bits as the
+# TileLang pair they replace, 3-4x faster per call. 0 goes back.
+export SGLANG_OPT_SM70_GDN_CHUNK_HMMA="${SGLANG_OPT_SM70_GDN_CHUNK_HMMA:-1}"
 # A fresh prompt's first prefill chunk (no cached prefix, up to this many
 # tokens) runs dense attention instead of QSA's top-2K selection; 0 = always
 # sparse, for comparisons.
@@ -140,6 +146,14 @@ _mamba_slots_default=20
 if [[ -f "$MODEL/hf_quant_config.json" ]]; then
   quant_args=(--quantization modelopt_fp4)
   export SGLANG_DSV41_MXFP8_W8A16="${SGLANG_DSV41_MXFP8_W8A16:-1}"
+  # Every MoE batch the SM70 decode kernels do not take
+  # (over 4 rows; 16 in verify and draft extend), so prefill, extend, decode of
+  # 5+ requests and dflash verify of 3+, runs on the grouped HMMA kernel. Batch
+  # invariant among those batches; at or under the limit the decode kernels run,
+  # whose bits differ. MoE block at 4096 tokens 2.6 -> 1.45 ms, at 170 0.53 ->
+  # 0.25 ms (one layer, V100); mean error vs fp64 equal to or lower than Marlin's.
+  # QWEN4_MOE_PREFILL=0 goes back to Marlin.
+  export SGLANG_OPT_SM70_NVFP4_MOE_PREFILL="${QWEN4_MOE_PREFILL:-${SGLANG_OPT_SM70_NVFP4_MOE_PREFILL:-1}}"
   _prefill_graphs_default=1
   _mamba_slots_default=64
 fi
@@ -200,6 +214,8 @@ if [[ "${QWEN4_VISION:-1}" == 0 ]]; then
 else
   vision_args=()
   export SGLANG_USE_HOST_VLM_CACHE="${SGLANG_USE_HOST_VLM_CACHE:-1}"
+  # What does not fit in here is encoded again for every chunk of its prompt.
+  export SGLANG_VLM_CACHE_SIZE_MB="${SGLANG_VLM_CACHE_SIZE_MB:-512}"
   export SGLANG_FORCE_CPU_IMAGE_PREPROCESSING="${SGLANG_FORCE_CPU_IMAGE_PREPROCESSING:-1}"
 fi
 

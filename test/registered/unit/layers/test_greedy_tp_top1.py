@@ -8,12 +8,16 @@ from sglang.srt.layers.logits_processor import (
     _is_strict_greedy_forward_batch,
 )
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
-from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
+from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo, SamplingFacts
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 
 
 def _strict_batch(**overrides):
-    sampling = SamplingBatchInfo(vocab_size=8, is_all_greedy=True, device="cpu")
+    sampling = SamplingBatchInfo(
+        vocab_size=8,
+        facts=SamplingFacts(all_greedy=True, any_greedy=True),
+        device="cpu",
+    )
     values = dict(
         is_prefill_only=False,
         forward_mode=ForwardMode.DECODE,
@@ -36,7 +40,7 @@ def test_strict_greedy_shortcut_rejects_full_logits_consumers(monkeypatch):
         _strict_batch(spec_algorithm=SpeculativeAlgorithm.DFLASH)
     )
     penalized = _strict_batch()
-    penalized.sampling_info.step_penalties = object()
+    penalized.sampling_info.penalties = object()
     assert not _is_strict_greedy_forward_batch(penalized)
     watermarked = _strict_batch()
     watermarked.sampling_info.watermark = object()
@@ -50,8 +54,11 @@ def test_strict_greedy_shortcut_rejects_full_logits_consumers(monkeypatch):
     constrained = _strict_batch()
     constrained.sampling_info.grammars = [object()]
     assert not _is_strict_greedy_forward_batch(constrained)
+    processed = _strict_batch()
+    processed.sampling_info.custom_logit_processors = [object()]
+    assert not _is_strict_greedy_forward_batch(processed)
     sampled = _strict_batch()
-    sampled.sampling_info.is_all_greedy = False
+    sampled.sampling_info.facts = SamplingFacts()
     assert not _is_strict_greedy_forward_batch(sampled)
 
 

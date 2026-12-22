@@ -79,6 +79,9 @@ export SGLANG_DSV41_MXFP8_W8A16="${SGLANG_DSV41_MXFP8_W8A16:-1}"
 # before launch to select the previous implementation for comparisons.
 export SGLANG_SM70_DENSE_GEMV="${SGLANG_SM70_DENSE_GEMV:-1}"
 export SGLANG_SM70_QWEN_FUSIONS="${SGLANG_SM70_QWEN_FUSIONS:-1}"
+# GDN prefill chunks on the hand-written tensor-core kernels: the same bits as the
+# TileLang pair they replace, 3-4x faster per call. 0 goes back.
+export SGLANG_OPT_SM70_GDN_CHUNK_HMMA="${SGLANG_OPT_SM70_GDN_CHUNK_HMMA:-1}"
 # A fresh prompt's first prefill chunk (no cached prefix, up to this many
 # tokens) runs dense attention instead of QSA's top-2K selection; 0 = always
 # sparse, for comparisons.

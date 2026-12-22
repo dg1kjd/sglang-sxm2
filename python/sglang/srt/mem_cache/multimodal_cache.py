@@ -73,6 +73,55 @@ class EmbeddingResult:
     embedding: torch.Tensor
 
 
+class _HostTier:
+    """Pinned host copies of the embeddings the device LRU evicts.
+
+    One pinned buffer, allocated at boot, is filled in ring order. A spill copies
+    an embedding there on a side stream after the caller's stream. It is a byte
+    copy, so each copy is bitwise equal to the evicted embedding
+    (test_mm_embedding_host_tier.py).
+    """
+
+    def __init__(self, nbytes: int):
+        pin = torch.cuda.is_available()
+        self.buf = torch.empty(nbytes, dtype=torch.uint8, pin_memory=pin)
+        self.stream: Optional[torch.cuda.Stream] = None
+        self.head = 0
+        # key -> (offset, nbytes, dtype, shape, device, spill event)
+        self.index: OrderedDict[Hashable, tuple] = OrderedDict()
+
+    def _claim(self, n: int) -> int:
+        """Ring offset for an n-byte copy; drops the copies it overlaps."""
+        start = self.head if self.head + n <= self.buf.numel() else 0
+        for k, e in list(self.index.items()):
+            if e[0] < start + n and start < e[0] + e[1]:
+                del self.index[k]
+        self.head = -(-(start + n) // 512) * 512
+        return start
+
+    def _copyable(self, entry: EmbeddingResult, n: int) -> bool:
+        """Copy only a plain EmbeddingResult whose contiguous CUDA tensor fits."""
+        if type(entry) is not EmbeddingResult or not entry.embedding.is_cuda:
+            return False
+        return entry.embedding.is_contiguous() and 0 < n <= self.buf.numel()
+
+    def spill(self, key: Hashable, entry: EmbeddingResult) -> None:
+        t = entry.embedding
+        n = t.numel() * t.element_size()
+        if not self._copyable(entry, n):
+            return
+        start = self._claim(n)
+        if self.stream is None:
+            self.stream = torch.cuda.Stream(t.device)
+        self.stream.wait_stream(torch.cuda.current_stream(t.device))
+        with torch.cuda.stream(self.stream):
+            dst = self.buf[start : start + n].view(t.dtype).view(t.shape)
+            dst.copy_(t, non_blocking=True)
+        event = self.stream.record_event()
+        t.record_stream(self.stream)
+        self.index[key] = (start, n, t.dtype, t.shape, t.device, event)
+
+
 class MultiModalStaticCache(MultimodalCache):
     """
     A server-level cache for multimodal embedding.
@@ -82,14 +131,18 @@ class MultiModalStaticCache(MultimodalCache):
     def __init__(
         self,
         max_size: int,
+        host_size: int = 0,
         host: bool = False,
     ):
         super().__init__()
         self.max_size = max_size
         self.mm_cache: OrderedDict[Hashable, EmbeddingResult] = OrderedDict()
         self.current_size = 0
-        # Host entries sit in pinned memory and each hit gets its own copy on the
-        # device the embedding came from, so the cache holds no GPU memory.
+        # SGLANG_VLM_HOST_CACHE_SIZE_MB; a 0-size LRU never evicts, so it gets none.
+        self.host_tier = _HostTier(host_size) if min(host_size, max_size) > 0 else None
+        # SGLANG_USE_HOST_VLM_CACHE: entries sit in pinned memory and each hit gets
+        # its own copy on the device the embedding came from, so the cache holds no
+        # GPU memory (the host tier above then has nothing to spill).
         self.host = host
         self._device: Optional[torch.device] = None
 
@@ -134,6 +187,8 @@ class MultiModalStaticCache(MultimodalCache):
                 return False
             lru_hash, lru_embedding = self.mm_cache.popitem(last=False)
             self.current_size -= _get_tensor_size(lru_embedding.embedding)
+            if self.host_tier is not None:
+                self.host_tier.spill(lru_hash, lru_embedding)
 
         if self.host and tensor.is_cuda:
             on_host = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)

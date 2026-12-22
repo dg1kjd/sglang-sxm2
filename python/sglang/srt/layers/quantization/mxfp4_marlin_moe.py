@@ -30,13 +30,13 @@ Exact SM70 pack (DeepSeek-V4.1-Flash experts):
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Optional
 
 import torch
 from torch.nn import Module
 
 from sglang.srt.layers.moe.moe_runner.marlin import MarlinMoeQuantInfo
-from sglang.srt.layers.moe.utils import MoeRunnerBackend
+from sglang.srt.layers.moe.utils import MoeRunnerBackend, get_moe_runner_backend
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.runtime_context import get_platform
 from sglang.srt.utils import log_info_on_rank0, round_up
@@ -49,9 +49,9 @@ logger = logging.getLogger(__name__)
 
 
 def build_marlin_moe_quant_info(
-    layer: Module, weight_bits: int = 4
+    layer: Module, weight_bits: int = 4, quant_type_id: Optional[int] = None
 ) -> MarlinMoeQuantInfo:
-    """Build Marlin quant_info for MXFP4 or MXFP8 MoE experts.
+    """Build Marlin quant_info for MXFP4, MXFP8 or block FP8 MoE experts.
 
     Single source for the runner inputs shared by the marlin path of
     ``Mxfp4MoEMethod.apply`` and :class:`Mxfp4MarlinMoEMethod`, including
@@ -67,6 +67,7 @@ def build_marlin_moe_quant_info(
         w13_g_idx_sort_indices=None,
         w2_g_idx_sort_indices=None,
         weight_bits=weight_bits,
+        quant_type_id=quant_type_id,
         is_k_full=True,
         w13_bias=getattr(layer, "w13_weight_bias", None),
         w2_bias=getattr(layer, "w2_weight_bias", None),
@@ -87,9 +88,17 @@ class Mxfp4MarlinMoEMethod:
     def create_moe_runner(self, layer, moe_runner_config):
         from sglang.srt.layers.moe.moe_runner import MoeRunner
 
+        moe_runner_backend = get_moe_runner_backend()
+        if moe_runner_backend.is_lora_marlin():
+            # lora_marlin: the LoRA MoE runner owns the forward of these tiles.
+            self._moe_runner_backend = moe_runner_backend
+            self.runner = None
+            return
         self.runner = MoeRunner(MoeRunnerBackend.MARLIN, moe_runner_config)
 
     def get_moe_runner_backend(self, layer):
+        if self.runner is None:
+            return self._moe_runner_backend
         return self.runner.runner_backend
 
     def get_moe_routing_method_type(
@@ -190,7 +199,8 @@ class Mxfp4MarlinMoEMethod:
             return
 
         platform = get_platform()
-        if platform.is_sm70:
+        # getattr: platform stubs in upstream's tests list only the archs they check.
+        if getattr(platform, "is_sm70", False):
             from sglang.srt.layers.quantization.marlin_utils import (
                 _sm70_marlin_v100_available,
             )
@@ -201,12 +211,20 @@ class Mxfp4MarlinMoEMethod:
                     "(scripts/setup_v100_marlin.sh). Refusing the SM70 JIT "
                     "repack stub, which would silently zero expert weights."
                 )
+        elif get_moe_runner_backend().is_lora_marlin():
+            if not (platform.is_sm90 or platform.is_sm100 or platform.is_sm120):
+                raise RuntimeError("MXFP4 Marlin requires SM90, SM100 or SM120.")
         elif not platform.is_sm90 and not platform.is_sm120:
             raise RuntimeError(
                 "MXFP4 Marlin requires SM90, SM120, or SM70+marlin_v100."
             )
 
-        if not check_moe_marlin_supports_layer(layer, 32, allow_tile_padding=True):
+        if not check_moe_marlin_supports_layer(
+            layer,
+            32,
+            allow_tile_padding=True,
+            has_w13_bias=getattr(layer, "w13_weight_bias", None) is not None,
+        ):
             raise RuntimeError(
                 "Current MXFP4 MoE layer does not satisfy Marlin constraints."
             )
@@ -222,7 +240,7 @@ class Mxfp4MarlinMoEMethod:
             logger,
             f"Preparing MXFP4 experts for Marlin backend (layer: {self.prefix})...",
         )
-        if self.runner.config.gemm1_alpha is not None:
+        if layer.moe_runner_config.gemm1_alpha is not None:
             deinterleave_moe_mxfp4_w13_for_marlin(layer)
         prepare_moe_mxfp4_layer_for_marlin(layer)
         layer._dsv4_mxfp4_backend = "marlin"

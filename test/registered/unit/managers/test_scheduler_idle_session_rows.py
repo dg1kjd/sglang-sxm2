@@ -32,6 +32,8 @@ def _scheduler(pin, running, free_rows):
         pending_member_rows=lambda batch: 0, pending_member_rows_of=lambda reqs: 0
     )
     s.running_batch = ScheduleBatch(reqs=running)
+    # The admission cap is min(pp_max_micro_batch_size, max_running_requests).
+    s.max_running_requests = NUM_ROWS
     return s
 
 

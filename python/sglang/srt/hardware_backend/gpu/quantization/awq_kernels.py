@@ -447,7 +447,9 @@ class AWQMoEKernel:
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         num_experts = layer.w13_qweight.shape[0]
         device = layer.w13_qweight.device
-        is_sm70 = torch.cuda.get_device_capability(device)[0] == 7
+        is_sm70 = (
+            device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 7
+        )
 
         layer.w13_g_idx_sort_indices = torch.nn.Parameter(
             torch.empty((num_experts, 0), dtype=torch.int32, device=device),
@@ -481,9 +483,11 @@ class AWQMoEKernel:
         scale_transform = (
             sm70_marlin_moe_logical_scales if is_sm70 else marlin_moe_permute_scales
         )
+        # w13 is (hidden_size -> 2 * intermediate_size_per_partition), so its
+        # scale permutation must key off the *input* dim, not the w2 K dim.
         marlin_w13_scales = scale_transform(
             s=w13_scales,
-            size_k=layer.intermediate_size_per_partition,
+            size_k=layer.hidden_size,
             size_n=w13_scales.shape[2],
             group_size=self.quant_config.group_size,
         )

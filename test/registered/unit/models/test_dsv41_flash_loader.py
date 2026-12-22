@@ -24,7 +24,7 @@ from sglang.srt.mem_cache.dsv41_v100_cpu_mock import (
 import torch
 from torch import nn
 
-from sglang.srt.managers.schedule_batch import MM_PAD_SHIFT_VALUE
+from sglang.srt.managers.req_types import MM_PAD_SHIFT_VALUE
 from sglang.srt.models.deepseek_v4 import (
     DeepseekV4ForCausalLM,
     _dsv41_image_position_mask,
@@ -256,8 +256,11 @@ class TestDsv41CpuVisionLoad(CustomTestCase):
             vision_n_layers = 1
             language_model_only = False
 
+        # The helper reads _target_worker (the attribute DSparkWorkerV2 sets),
+        # not the target_worker property, which recurses through __getattr__
+        # on a worker built without one.
         class _Worker:
-            class target_worker:
+            class _target_worker:
                 class model_runner:
                     class model_config:
                         hf_config = _HF()

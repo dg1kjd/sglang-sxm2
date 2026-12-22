@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 
 _STARTED = False
 _START_FAILED = False
+_STARTED_LIMIT = 0.0
 
 
 @cache_once
@@ -65,10 +66,24 @@ def sm70_dsv41_host_gemv_available() -> bool:
         return False
 
 
-def host_gemv_start(n_threads: Optional[int] = None) -> bool:
-    """Start the per-process CPU worker pool and mapped mailbox. Idempotent."""
-    global _STARTED, _START_FAILED
+def _limit(swiglu_limit: Optional[float]) -> float:
+    """The kernels' clamp argument: <= 0 means no clamp (swiglu_limit_func)."""
+    return 0.0 if swiglu_limit is None else max(0.0, float(swiglu_limit))
+
+
+def host_gemv_start(
+    n_threads: Optional[int] = None, swiglu_limit: Optional[float] = None
+) -> bool:
+    """Start the per-process CPU worker pool and mapped mailbox. Idempotent for
+    one swiglu_limit: the workers clamp with the limit they started with."""
+    global _STARTED, _START_FAILED, _STARTED_LIMIT
+    limit = _limit(swiglu_limit)
     if _STARTED:
+        if limit != _STARTED_LIMIT:
+            raise RuntimeError(
+                f"sm70_dsv41 host GEMV started with swiglu_limit={_STARTED_LIMIT}, "
+                f"asked for {limit}"
+            )
         return True
     if _START_FAILED:
         return False
@@ -77,9 +92,10 @@ def host_gemv_start(n_threads: Optional[int] = None) -> bool:
     n_threads = max(1, min(int(n_threads), 16))
     try:
         _module().host_gemv_start(
-            torch.tensor([n_threads], dtype=torch.int32, device="cpu")
+            torch.tensor([n_threads], dtype=torch.int32, device="cpu"), limit
         )
         _STARTED = True
+        _STARTED_LIMIT = limit
         return True
     except Exception:
         _START_FAILED = True
@@ -102,6 +118,7 @@ def host_mxfp4_moe_expert(
     s2: torch.Tensor,
     weight: float = 1.0,
     y: Optional[torch.Tensor] = None,
+    swiglu_limit: Optional[float] = None,
 ) -> torch.Tensor:
     """CPU GEMV of one marlin_v100 packed expert. All tensors on CPU."""
     if y is None:
@@ -115,6 +132,7 @@ def host_mxfp4_moe_expert(
         s2.contiguous().view(torch.uint8),
         y,
         w,
+        _limit(swiglu_limit),
     )
     return y
 

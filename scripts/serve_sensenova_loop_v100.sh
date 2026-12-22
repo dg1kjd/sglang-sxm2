@@ -71,6 +71,10 @@ export SGLANG_ENABLE_HEALTH_ENDPOINT_GENERATION=0
 export SGLANG_NUMA_BIND_V2=0
 export SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK="${SGLANG_SKIP_SGL_KERNEL_VERSION_CHECK:-1}"
 export PYTHONPATH="$REPO/python"
+# Encoded pictures stay in host memory, up to 512 MB per rank. The default, 100 MB on the GPU, does not hold a
+# 4096x4096 picture (134 MB), which is then encoded again for every 4,096 tokens of the prompt.
+export SGLANG_USE_HOST_VLM_CACHE="${SGLANG_USE_HOST_VLM_CACHE:-1}"
+export SGLANG_VLM_CACHE_SIZE_MB="${SGLANG_VLM_CACHE_SIZE_MB:-512}"
 
 args=(
   --trust-remote-code

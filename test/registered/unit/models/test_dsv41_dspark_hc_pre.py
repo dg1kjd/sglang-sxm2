@@ -54,7 +54,9 @@ class TestDsv41DsparkHcPre(CustomTestCase):
     def test_compute_q_uses_v41_qb_not_head_rmsnorm(self):
         self.assertFalse(DeepseekV41Config.q_head_norm)
         src = inspect.getsource(DSparkAttention._compute_q)
-        self.assertIn("if not self.q_head_norm:", src)
+        # No head RMSNorm without q_head_norm: the fused kernel gets no eps, and
+        # the no-q_out path is rope only.
+        self.assertIn("eps = self.eps if self.q_head_norm else None", src)
         self.assertIn("fused_rope_inplace", src)
         self.assertIn("self.wq_b", src)
 

@@ -404,6 +404,24 @@ class TileLangGDNKernel(LinearAttnKernelBase):
             if mixed_qkv.shape[0] <= direct_max_tokens
             else packed_chunked_gdn_sm70
         )
+        if packed_impl is packed_chunked_gdn_sm70:
+            from sglang.srt.layers.attention.linear.kernels.gdn_capture import (
+                maybe_capture,
+            )
+
+            maybe_capture(
+                kwargs.get("layer_id"),
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                scale=scale,
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                query_start_loc=query_start_loc,
+                store_checkpoints=store_checkpoints,
+            )
         out, checkpoints = packed_impl(
             mixed_qkv,
             a,

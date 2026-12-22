@@ -95,6 +95,7 @@ markdown-it-py==4.2.0
 MarkupSafe==3.0.3
 matplotlib-inline==0.2.2
 mdurl==0.1.2
+meteorjson==3.13.0
 mistral_common==1.11.7
 ml_dtypes==0.6.0
 modelscope==1.39.1

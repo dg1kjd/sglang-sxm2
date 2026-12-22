@@ -31,6 +31,8 @@ import torch
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.radix_attention import AttentionType
+from sglang.srt.mem_cache.kv.alloc.id_space import IdSpaceKind
+from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 
 if TYPE_CHECKING:
     from sglang.srt.layers.radix_attention import RadixAttention
@@ -185,6 +187,9 @@ class FlashAttnV100Backend(AttentionBackend):
 
         self.model_runner = model_runner
         self.device = model_runner.device
+        # This forward's write ids in the sliding-window sub-pool (None without
+        # one); the SWA pool takes them from the write loc, it never translates.
+        self._window_write_ids: Optional[torch.Tensor] = None
         self.page_size = model_runner.page_size
         # Compressed QSA needs page_size 64, and its own backend replaces this
         # one for the full-attention layers.
@@ -267,6 +272,8 @@ class FlashAttnV100Backend(AttentionBackend):
         # Buffers for piecewise cuda-graph capture of extend.
         self._cg_page_table: Optional[torch.Tensor] = None
         self._cg_swa_page_table: Optional[torch.Tensor] = None
+        # Graph mode: the window write ids in a fixed buffer, refilled at replay.
+        self._cg_window_write_ids: Optional[torch.Tensor] = None
         self._cg_seq_lens: Optional[torch.Tensor] = None
         self._cg_query_start_loc: Optional[torch.Tensor] = None
         self._cg_prefix_kv_lens: Optional[torch.Tensor] = None
@@ -537,6 +544,7 @@ class FlashAttnV100Backend(AttentionBackend):
 
     def init_forward_metadata(self, forward_batch: "ForwardBatch"):
         mode = forward_batch.forward_mode
+        self._window_write_ids = None
         if (
             (
                 self._uses_sm70_fp8_kv
@@ -572,6 +580,10 @@ class FlashAttnV100Backend(AttentionBackend):
             build_smallq=self._uses_native_linear_verify(mode),
         )
         self.forward_metadata = md
+        if md.swa_page_table is not None:
+            self._window_write_ids = self.model_runner.runner_ids.write_ids(
+                forward_batch, IdSpaceKind.SLIDING_WINDOW
+            )
         if self._uses_sm70_fp8_kv and (
             self._uses_native_linear_verify(mode)
             # Full aligned E5M2 chunks use the native bridge, but the final
@@ -600,6 +612,9 @@ class FlashAttnV100Backend(AttentionBackend):
         ):
             self._cg_swa_page_table = torch.zeros(
                 max_bs, self._max_pages, dtype=torch.int32, device=self.device
+            )
+            self._cg_window_write_ids = torch.zeros(
+                max_num_tokens, dtype=torch.int64, device=self.device
             )
         self._cg_seq_lens = torch.zeros(max_bs, dtype=torch.int32, device=self.device)
         self._cg_query_start_loc = torch.zeros(
@@ -639,12 +654,38 @@ class FlashAttnV100Backend(AttentionBackend):
             or (mode.is_target_verify() and not self._uses_native_linear_verify(mode))
         )
 
+    def _set_cg_window_write_ids(
+        self, forward_batch: "ForwardBatch", in_capture: bool
+    ) -> None:
+        """The batch's sliding-window write ids, in the fixed buffer the
+        captured store reads (zeros, the sink, while capturing)."""
+        self._window_write_ids = None
+        buf = self._cg_window_write_ids
+        out_cache_loc = forward_batch.out_cache_loc
+        if buf is None or out_cache_loc is None:
+            return
+        n = out_cache_loc.shape[0]
+        if n > buf.shape[0]:
+            raise RuntimeError(
+                f"{n} write ids exceed the {buf.shape[0]}-token graph buffer"
+            )
+        if in_capture:
+            buf[:n].zero_()
+        else:
+            buf[:n].copy_(
+                self.model_runner.runner_ids.write_ids(
+                    forward_batch, IdSpaceKind.SLIDING_WINDOW
+                )
+            )
+        self._window_write_ids = buf[:n]
+
     def init_forward_metadata_out_graph(
         self,
         forward_batch: "ForwardBatch",
         in_capture: bool = False,
     ):
         mode = forward_batch.forward_mode
+        self._window_write_ids = None
         if self._graph_runs_on_triton(mode):
             self._triton.init_forward_metadata_out_graph(
                 forward_batch, in_capture=in_capture
@@ -665,7 +706,9 @@ class FlashAttnV100Backend(AttentionBackend):
                 seq_lens,
                 int(forward_batch.spec_info.draft_token_num),
             )
+            self._set_cg_window_write_ids(forward_batch, in_capture)
             return
+        self._set_cg_window_write_ids(forward_batch, in_capture)
         if in_capture:
             # Extend capture: metadata buffers are filled at replay time.
             self.forward_metadata = FlashAttnV100ExtendMetadata(
@@ -1104,15 +1147,16 @@ class FlashAttnV100Backend(AttentionBackend):
                 **kwargs,
             )
 
-        cache_loc = (
-            forward_batch.out_cache_loc
-            if not layer.is_cross_attention
-            else forward_batch.encoder_out_cache_loc
-        )
         if save_kv_cache and k is not None:
             self.token_to_kv_pool.set_kv_buffer(
                 layer,
-                cache_loc,
+                KVWriteLoc.for_layer(
+                    forward_batch,
+                    layer,
+                    window_locs=window_write_locs(
+                        self.model_runner.runner_ids, self._window_write_ids
+                    ),
+                ),
                 k,
                 v,
                 layer.k_scale,

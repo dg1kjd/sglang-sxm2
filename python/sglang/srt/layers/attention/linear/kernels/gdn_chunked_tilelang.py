@@ -12,6 +12,11 @@ Unlike the Hopper schedule that motivated the algorithm, this implementation
 uses ordinary CTA synchronization, explicit shared-memory transposes and SM70
 MMA shapes.  Persistent state is read and written directly in SGLang's indexed
 ``[slot, Hv, V, K]`` cache layout.
+
+The number of requests in a batch and the number of state slots are run-time
+shapes, not compile-time constants: the device code uses them only for index
+bounds, and as constants they cost one 8-10 s build per batch size and pool
+size.
 """
 
 import os
@@ -29,6 +34,7 @@ from sglang.kernels.ops.attention.fla.index import (
     prepare_chunk_offsets,
 )
 from sglang.kernels.ops.attention.fla.l2norm import l2norm_fwd
+from sglang.srt.environ import envs
 
 CHUNK_SIZE = 64
 KKT_SHARED_ROWS = 96
@@ -174,11 +180,11 @@ def _packed_v_copy_kernel(
     execution_backend=_EXECUTION_BACKEND,
     pass_configs=_GATE_PASS_CONFIGS,
 )
-def _packed_gate_cumsum_kernel(value_heads: int, num_sequences: int):
+def _packed_gate_cumsum_kernel(value_heads: int):
     """Fuse sigmoid/softplus gating with a 64-token inclusive scan."""
 
     tokens = T.dynamic("tokens")
-    sequences = num_sequences
+    boundaries = T.dynamic("boundaries")
     chunks = T.dynamic("chunks")
 
     @T.prim_func
@@ -187,7 +193,7 @@ def _packed_gate_cumsum_kernel(value_heads: int, num_sequences: int):
         GateB: T.Tensor([tokens, value_heads], T.float16),
         ALog: T.Tensor([value_heads], T.float32),
         DtBias: T.Tensor([value_heads], T.float16),
-        CuSeqLens: T.Tensor([sequences + 1], T.int32),
+        CuSeqLens: T.Tensor([boundaries], T.int32),
         ChunkIndices: T.Tensor([chunks, 2], T.int32),
         GateCumsum: T.Tensor([1, tokens, value_heads], T.float32),
         Beta: T.Tensor([1, tokens, value_heads], T.float32),
@@ -298,8 +304,6 @@ def _packed_gate_raw_kernel(value_heads: int):
 def _packed_recurrent_kernel(
     q_heads: int,
     value_heads: int,
-    num_sequences: int,
-    state_slots: int,
     column_groups_per_block: int,
     store_checkpoints: bool,
     state_fp32: bool,
@@ -308,6 +312,8 @@ def _packed_recurrent_kernel(
 
     tokens = T.dynamic("tokens")
     chunks = T.dynamic("chunks")
+    sequences = T.dynamic("sequences")
+    state_slots = T.dynamic("state_slots")
     mixed_dim = 2 * q_heads * KEY_DIM + value_heads * VALUE_DIM
     subgroup_width = 16
     columns = 4
@@ -328,9 +334,9 @@ def _packed_recurrent_kernel(
         Gate: T.Tensor([1, tokens, value_heads], T.float32),
         Beta: T.Tensor([1, tokens, value_heads], T.float32),
         State: T.Tensor([state_slots, value_heads, VALUE_DIM, KEY_DIM], state_dtype),
-        StateIndices: T.Tensor([num_sequences], T.int32),
-        CuSeqLens: T.Tensor([num_sequences + 1], T.int32),
-        ChunkOffsets: T.Tensor([num_sequences + 1], T.int32),
+        StateIndices: T.Tensor([sequences], T.int32),
+        CuSeqLens: T.Tensor([sequences + 1], T.int32),
+        ChunkOffsets: T.Tensor([sequences + 1], T.int32),
         Scale: T.float32,
         Output: T.Tensor([1, tokens, value_heads, VALUE_DIM], T.float16),
         Checkpoints: T.Tensor([1, chunks, value_heads, VALUE_DIM, KEY_DIM], T.float16),
@@ -338,7 +344,7 @@ def _packed_recurrent_kernel(
         with T.Kernel(
             value_ctas,
             value_heads,
-            num_sequences,
+            sequences,
             threads=threads,
         ) as (value_cta, value_head, sequence):
             state = T.alloc_local([columns, rows_per_lane], T.float32)
@@ -513,11 +519,11 @@ def _packed_recurrent_kernel(
     execution_backend=_EXECUTION_BACKEND,
     pass_configs=_PASS_CONFIGS,
 )
-def _kkt_raw_kernel(q_heads: int, value_heads: int, num_sequences: int):
+def _kkt_raw_kernel(q_heads: int, value_heads: int):
     """Build the raw strictly-lower ``beta * K K^T`` matrix."""
 
     tokens = T.dynamic("tokens")
-    sequences = num_sequences
+    boundaries = T.dynamic("boundaries")
     chunks = T.dynamic("chunks")
     heads_per_key = value_heads // q_heads
 
@@ -525,7 +531,7 @@ def _kkt_raw_kernel(q_heads: int, value_heads: int, num_sequences: int):
     def main(
         K: T.Tensor([1, tokens, q_heads, KEY_DIM], T.float16),
         Beta: T.Tensor([1, tokens, value_heads], T.float32),
-        CuSeqLens: T.Tensor([sequences + 1], T.int32),
+        CuSeqLens: T.Tensor([boundaries], T.int32),
         ChunkIndices: T.Tensor([chunks, 2], T.int32),
         Raw: T.Tensor([1, tokens, value_heads, CHUNK_SIZE], T.float32),
     ):
@@ -572,11 +578,11 @@ def _kkt_raw_kernel(q_heads: int, value_heads: int, num_sequences: int):
     execution_backend=_EXECUTION_BACKEND,
     pass_configs=_PASS_CONFIGS,
 )
-def _kkt_inverse_kernel(q_heads: int, value_heads: int, num_sequences: int):
+def _kkt_inverse_kernel(q_heads: int, value_heads: int):
     """Fuse KKT construction and SM70-friendly 16/32/64 inversion."""
 
     tokens = T.dynamic("tokens")
-    sequences = num_sequences
+    boundaries = T.dynamic("boundaries")
     chunks = T.dynamic("chunks")
     heads_per_key = value_heads // q_heads
 
@@ -630,7 +636,7 @@ def _kkt_inverse_kernel(q_heads: int, value_heads: int, num_sequences: int):
     def main(
         K: T.Tensor([1, tokens, q_heads, KEY_DIM], T.float16),
         Beta: T.Tensor([1, tokens, value_heads], T.float32),
-        CuSeqLens: T.Tensor([sequences + 1], T.int32),
+        CuSeqLens: T.Tensor([boundaries], T.int32),
         ChunkIndices: T.Tensor([chunks, 2], T.int32),
         Inverse: T.Tensor([1, tokens, value_heads, CHUNK_SIZE], T.float16),
     ):
@@ -786,8 +792,6 @@ def _kkt_inverse_kernel(q_heads: int, value_heads: int, num_sequences: int):
 def _chunk_forward_kernel(
     q_heads: int,
     value_heads: int,
-    num_sequences: int,
-    state_slots: int,
     store_checkpoints: bool,
     state_fp32: bool,
     value_block: int = VALUE_BLOCK,
@@ -799,7 +803,8 @@ def _chunk_forward_kernel(
     if k_reuse_mode not in (0, 1, 2, 3, 4):
         raise ValueError("k_reuse_mode must be between 0 and 4")
     tokens = T.dynamic("tokens")
-    sequences = num_sequences
+    sequences = T.dynamic("sequences")
+    state_slots = T.dynamic("state_slots")
     chunks = T.dynamic("chunks")
     heads_per_key = value_heads // q_heads
     state_dtype = T.float32 if state_fp32 else T.float16
@@ -1076,8 +1081,6 @@ def _chunk_forward_kernel(
 def _state_output_kernel(
     q_heads: int,
     value_heads: int,
-    num_sequences: int,
-    state_slots: int,
     store_checkpoints: bool,
     state_fp32: bool,
     value_block: int = VALUE_BLOCK,
@@ -1091,7 +1094,8 @@ def _state_output_kernel(
     """
 
     tokens = T.dynamic("tokens")
-    sequences = num_sequences
+    sequences = T.dynamic("sequences")
+    state_slots = T.dynamic("state_slots")
     chunks = T.dynamic("chunks")
     heads_per_key = value_heads // q_heads
     state_dtype = T.float32 if state_fp32 else T.float16
@@ -1280,8 +1284,8 @@ def _state_output_kernel(
 
 
 @lru_cache(maxsize=None)
-def _get_kkt_raw(q_heads: int, value_heads: int, num_sequences: int):
-    return _kkt_raw_kernel(q_heads, value_heads, num_sequences)
+def _get_kkt_raw(q_heads: int, value_heads: int):
+    return _kkt_raw_kernel(q_heads, value_heads)
 
 
 @lru_cache(maxsize=None)
@@ -1295,8 +1299,8 @@ def _get_packed_v_copy(q_heads: int, value_heads: int):
 
 
 @lru_cache(maxsize=None)
-def _get_packed_gate_cumsum(value_heads: int, num_sequences: int):
-    return _packed_gate_cumsum_kernel(value_heads, num_sequences)
+def _get_packed_gate_cumsum(value_heads: int):
+    return _packed_gate_cumsum_kernel(value_heads)
 
 
 @lru_cache(maxsize=None)
@@ -1308,8 +1312,6 @@ def _get_packed_gate_raw(value_heads: int):
 def _get_packed_recurrent(
     q_heads: int,
     value_heads: int,
-    num_sequences: int,
-    state_slots: int,
     column_groups_per_block: int,
     store_checkpoints: bool,
     state_fp32: bool,
@@ -1317,8 +1319,6 @@ def _get_packed_recurrent(
     return _packed_recurrent_kernel(
         q_heads,
         value_heads,
-        num_sequences,
-        state_slots,
         column_groups_per_block,
         store_checkpoints,
         state_fp32,
@@ -1326,16 +1326,14 @@ def _get_packed_recurrent(
 
 
 @lru_cache(maxsize=None)
-def _get_kkt_inverse(q_heads: int, value_heads: int, num_sequences: int):
-    return _kkt_inverse_kernel(q_heads, value_heads, num_sequences)
+def _get_kkt_inverse(q_heads: int, value_heads: int):
+    return _kkt_inverse_kernel(q_heads, value_heads)
 
 
 @lru_cache(maxsize=None)
 def _get_chunk_forward(
     q_heads: int,
     value_heads: int,
-    num_sequences: int,
-    state_slots: int,
     store_checkpoints: bool,
     state_fp32: bool,
     value_block: int = VALUE_BLOCK,
@@ -1345,8 +1343,6 @@ def _get_chunk_forward(
     return _chunk_forward_kernel(
         q_heads,
         value_heads,
-        num_sequences,
-        state_slots,
         store_checkpoints,
         state_fp32,
         value_block,
@@ -1359,8 +1355,6 @@ def _get_chunk_forward(
 def _get_state_output(
     q_heads: int,
     value_heads: int,
-    num_sequences: int,
-    state_slots: int,
     store_checkpoints: bool,
     state_fp32: bool,
     value_block: int = VALUE_BLOCK,
@@ -1368,12 +1362,16 @@ def _get_state_output(
     return _state_output_kernel(
         q_heads,
         value_heads,
-        num_sequences,
-        state_slots,
         store_checkpoints,
         state_fp32,
         value_block,
     )
+
+
+@lru_cache(maxsize=1)
+def _chunk_hmma_enabled() -> bool:
+    """SGLANG_OPT_SM70_GDN_CHUNK_HMMA, read once per process (tests clear the cache)."""
+    return envs.SGLANG_OPT_SM70_GDN_CHUNK_HMMA.get()
 
 
 @lru_cache(maxsize=None)
@@ -1506,8 +1504,6 @@ def packed_recurrent_gdn_sm70(
     output = _get_packed_recurrent(
         q_heads,
         value_heads,
-        state_indices.numel(),
-        state.shape[0],
         groups,
         store_checkpoints,
         state.dtype == torch.float32,
@@ -1649,7 +1645,7 @@ def prepare_packed_gdn_sm70(
     # row-strided projection output.  Keep the compact copy available for the
     # generic/Triton control path and external callers.
     v = _get_packed_v_copy(q_heads, value_heads)(mixed_qkv) if copy_v else mixed_qkv
-    gate_cumsum, beta = _get_packed_gate_cumsum(value_heads, cu_seqlens.numel() - 1)(
+    gate_cumsum, beta = _get_packed_gate_cumsum(value_heads)(
         gate_a,
         gate_b,
         a_log,
@@ -1745,17 +1741,53 @@ def chunked_gdn_sm70(
             device=q.device,
         )
 
+    if _chunk_hmma_enabled():
+        # Hand-written Volta HMMA kernels (sm70_gdn_chunk_prefill): same contract,
+        # checkpoint layout and arithmetic as the TileLang pair below (bit-identical
+        # in the kernel tests), faster. The pair stays the default until the engine
+        # gates pass on the HMMA kernels, and the rollback after that.
+        from sglang.kernels.ops.attention.sm70_gdn_chunk_prefill import (
+            sm70_gdn_chunk_prefill,
+        )
+
+        chunk_states = (
+            checkpoints
+            if store_checkpoints
+            else torch.empty(
+                (1, num_chunks, value_heads, value_dim, key_dim),
+                dtype=torch.float16,
+                device=q.device,
+            )
+        )
+        sm70_gdn_chunk_prefill(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            g_cumsum.to(torch.float32).contiguous(),
+            beta.to(torch.float32).contiguous(),
+            scale=scale,
+            state=state,
+            state_indices=state_indices,
+            cu_seqlens=cu_seqlens,
+            chunk_indices=chunk_indices,
+            chunk_offsets=chunk_offsets.contiguous(),
+            output=output,
+            checkpoints=chunk_states,
+            packed_v=packed_v,
+        )
+        return output, checkpoints if store_checkpoints else None
+
     full_tilelang = os.environ.get("SGLANG_V100_GDN_FULL_TILELANG", "1").strip().lower()
     if full_tilelang not in ("0", "false", "off", "no", "1", "true", "on", "yes"):
         raise ValueError("SGLANG_V100_GDN_FULL_TILELANG must be a boolean value")
     if full_tilelang in ("1", "true", "on", "yes"):
-        num_sequences = state_indices.numel()
-        state_slots = state.shape[0]
         value_block_env = os.environ.get("SGLANG_V100_GDN_VALUE_BLOCK")
         value_block = (
             int(value_block_env)
             if value_block_env is not None
-            else _default_value_block(num_sequences, value_heads, q.device)
+            else _default_value_block(
+                state_indices.numel(), value_heads, q.device
+            )
         )
         k_reuse_mode = int(os.environ.get("SGLANG_V100_GDN_K_REUSE_MODE", "3"))
         if value_block not in (16, 32):
@@ -1764,7 +1796,7 @@ def chunked_gdn_sm70(
             raise ValueError("SGLANG_V100_GDN_K_REUSE_MODE must be 0 or 3")
         if value_block == 32 and k_reuse_mode != 3:
             raise ValueError("The 32-column SM70 GDN schedule requires K reuse mode 3")
-        inverse = _get_kkt_inverse(q_heads, value_heads, num_sequences)(
+        inverse = _get_kkt_inverse(q_heads, value_heads)(
             k,
             beta,
             cu_seqlens,
@@ -1773,8 +1805,6 @@ def chunked_gdn_sm70(
         _get_chunk_forward(
             q_heads,
             value_heads,
-            num_sequences,
-            state_slots,
             store_checkpoints,
             state.dtype == torch.float32,
             value_block=value_block,
@@ -1811,8 +1841,6 @@ def chunked_gdn_sm70(
         _get_state_output(
             q_heads,
             value_heads,
-            state_indices.numel(),
-            state.shape[0],
             store_checkpoints,
             state.dtype == torch.float32,
         )(

@@ -54,6 +54,7 @@ from sglang.srt.model_executor.runner_utils.pool import (
     get_or_create_global_graph_memory_pool,
     graph_pool_capture_scope,
     graph_pool_replay_scope,
+    sync_graph_pool_reader_events,
 )
 from sglang.srt.runtime_context import get_parallel
 from sglang.srt.utils import is_cuda, is_npu, is_xpu
@@ -279,12 +280,8 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             kwargs[field.name] = fn(val) if torch.is_tensor(val) else val
         return LogitsProcessorOutput(**kwargs)
 
-    def _output_rows(self, output: Any, cap: int) -> int:
-        """Leading-dim row count actually produced by the body, clamped to ``cap``.
-
-        A body that shards or prunes its output along dim 0 returns fewer than
-        ``cap`` rows; everything else returns exactly ``cap``.
-        """
+    def _output_rows(self, output: Any, cap: int) -> Any:
+        """Rows per output leaf, clamped to ``cap``; leaves can differ under SP."""
         runner_rows = self._cuda_graph_runner.cuda_graph_output_rows(output)
         if runner_rows is not None:
             return runner_rows
@@ -296,10 +293,9 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 return cap
             return min(cap, logits.shape[0])
         if isinstance(output, PPProxyTensors):
-            rows = [t.shape[0] for t in output.tensors.values()]
-            return min([cap, *rows])
-        if isinstance(output, (list, tuple)) and output:
-            return min(self._output_rows(o, cap) for o in output if o is not None)
+            return {key: min(cap, t.shape[0]) for key, t in output.tensors.items()}
+        if isinstance(output, (list, tuple)):
+            return type(output)(self._output_rows(o, cap) for o in output)
         return cap
 
     def _alloc_full_buffer(self, output: Any, size: int) -> Any:
@@ -325,7 +321,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
             return [self._alloc_full_buffer(o, size) for o in output]
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
-    def _slice_output(self, output: Any, num_tokens: int) -> Any:
+    def _slice_output(self, output: Any, num_tokens: Any) -> Any:
         if output is None:
             return None
         if torch.is_tensor(output):
@@ -335,15 +331,21 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                 output, lambda t: self._slice_output(t, num_tokens)
             )
         if isinstance(output, PPProxyTensors):
-            return output[:num_tokens]
-        if isinstance(output, tuple):
-            return tuple(self._slice_output(item, num_tokens) for item in output)
-        if isinstance(output, list):
-            return [self._slice_output(item, num_tokens) for item in output]
+            if isinstance(num_tokens, int):
+                num_tokens = dict.fromkeys(output.tensors, num_tokens)
+            return PPProxyTensors(
+                {key: t[: num_tokens[key]] for key, t in output.tensors.items()}
+            )
+        if isinstance(output, (list, tuple)):
+            if isinstance(num_tokens, int):
+                num_tokens = [num_tokens] * len(output)
+            return type(output)(
+                self._slice_output(item, rows) for item, rows in zip(output, num_tokens)
+            )
         raise TypeError(f"Unsupported BCG output type: {type(output)}")
 
     def _copy_output_to_buffer(
-        self, output: Any, output_buffer: Any, num_tokens: int
+        self, output: Any, output_buffer: Any, num_tokens: Any
     ) -> None:
         if output is None or output_buffer is None:
             if output is None and output_buffer is None:
@@ -374,9 +376,11 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                     "BCG output proxy structure changed between capture sizes: "
                     f"{output.tensors.keys()} != {output_buffer.tensors.keys()}"
                 )
+            if isinstance(num_tokens, int):
+                num_tokens = dict.fromkeys(output.tensors, num_tokens)
             for key, tensor in output.tensors.items():
                 self._copy_output_to_buffer(
-                    tensor, output_buffer.tensors[key], num_tokens
+                    tensor, output_buffer.tensors[key], num_tokens[key]
                 )
             return
         if (isinstance(output, list) and isinstance(output_buffer, list)) or (
@@ -387,8 +391,10 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
                     "BCG output sequence structure changed between capture sizes: "
                     f"{len(output)} != {len(output_buffer)}"
                 )
-            for item, buffer in zip(output, output_buffer):
-                self._copy_output_to_buffer(item, buffer, num_tokens)
+            if isinstance(num_tokens, int):
+                num_tokens = [num_tokens] * len(output)
+            for item, buffer, rows in zip(output, output_buffer, num_tokens):
+                self._copy_output_to_buffer(item, buffer, rows)
             return
         raise TypeError(
             "Unsupported BCG output buffer pair: "
@@ -436,6 +442,7 @@ class BreakableCudaGraphBackend(DedupedCudaGraphMixin, BaseBreakableGraphBackend
         return out
 
     def cleanup(self) -> None:
+        sync_graph_pool_reader_events()
         self.close()
         self._graphs.clear()
         self._outputs.clear()

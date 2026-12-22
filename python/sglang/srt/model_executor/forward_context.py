@@ -47,6 +47,9 @@ class ForwardContext:
     attn_backend: AttentionBackend
     # Resolve after batch preparation; captured calls retain the static buffer.
     moe_num_token_non_padded: Optional[Callable[[], Optional[torch.Tensor]]] = None
+    # Real rows per DP rank when the MoE input is a MAX_LEN DP gather; same
+    # resolution rule as moe_num_token_non_padded.
+    moe_dp_real_rows: Optional[Callable[[], Optional[torch.Tensor]]] = None
     # A TBO child's rows within its parent batch; None outside a TBO child.
     tbo_parent_token_range: Optional[tuple[int, int]] = None
     # This DP rank's first parent row when the child's MoE sees gathered rows.
@@ -102,10 +105,16 @@ def forward_context(
         ctx = replace(
             ctx,
             moe_num_token_non_padded=forward_batch.moe_num_token_non_padded,
-            forward_mode=forward_batch.forward_mode,
+            moe_dp_real_rows=forward_batch.moe_dp_real_rows,
+            # getattr: capture-time stand-ins may carry no forward mode.
+            forward_mode=getattr(forward_batch, "forward_mode", None),
         )
     elif ctx.moe_num_token_non_padded is None and _current is not None:
-        ctx = replace(ctx, moe_num_token_non_padded=_current.moe_num_token_non_padded)
+        ctx = replace(
+            ctx,
+            moe_num_token_non_padded=_current.moe_num_token_non_padded,
+            moe_dp_real_rows=_current.moe_dp_real_rows,
+        )
     prev = set_forward_context(ctx)
     try:
         yield

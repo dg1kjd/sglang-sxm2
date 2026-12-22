@@ -50,6 +50,18 @@ def _make_config():
     )
 
 
+def _selection_stub():
+    """The attributes of a QSAIndexer that its token selection reads."""
+    stub = SimpleNamespace(
+        token_topk=2048,
+        compress_ratio=RATIO,
+        block_topk=512,
+        index_n_heads=NUM_Q_HEADS,
+    )
+    stub.prefill_selection_width = lambda: QSAIndexer.prefill_selection_width(stub)
+    return stub
+
+
 def _make_rotary(mrope_section, mrope_interleaved, device, dtype=torch.bfloat16):
     return MRotaryEmbedding(
         head_size=HEAD_DIM,
@@ -530,7 +542,7 @@ def test_select_prefill_tokens_relative_matches_absolute(
     q, k, starts, ends, width = _packed_prefill_case(
         lengths, rows_per_block, device, torch.bfloat16, seed=5, empty_rows=True
     )
-    indexer = SimpleNamespace(token_topk=2048, compress_ratio=RATIO, block_topk=512)
+    indexer = _selection_stub()
     # Shrink the logits budget so the relative path runs as several row chunks,
     # with chunk boundaries inside requests, as large batches do.
     monkeypatch.setattr(
@@ -621,7 +633,7 @@ def test_select_prefill_tokens_split_matches_one_rank(
         lengths, rows_per_block, torch.device("cuda"), torch.bfloat16, 7, True
     )
     rows = q.shape[0]
-    indexer = SimpleNamespace(token_topk=2048, compress_ratio=RATIO, block_topk=512)
+    indexer = _selection_stub()
     monkeypatch.setattr(
         qsa_indexer_module, "_QSA_PREFILL_LOGITS_BUDGET_BYTES", 64 * width * 4
     )
@@ -934,7 +946,7 @@ def test_decode_block_selection_is_ordered_and_tie_stable(monkeypatch):
     # Past a row's length the decode scorer leaves the buffer unset.
     logits.masked_fill_(columns >= lengths[:, None], 1e9)
 
-    def mock_mqa_decode(*args, min_scored_len, group_queries=False):
+    def mock_mqa_decode(*args, min_scored_len, **kwargs):
         assert min_scored_len == 512
         return logits
 
@@ -943,7 +955,7 @@ def test_decode_block_selection_is_ordered_and_tie_stable(monkeypatch):
 
     for _ in range(4):
         actual = QSAIndexer.select_decode_tokens(
-            SimpleNamespace(block_topk=512),
+            _selection_stub(),
             q=logits,
             compressed_cache=logits,
             compressed_page_table=lengths,

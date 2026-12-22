@@ -7,7 +7,7 @@
   },
   "qwen38": {
     "repo": "local-inference-lab/Qwen3.8-Flash-Next-NVFP4",
-    "revision": "6c01ac378d22f6652c9f392c87700496eca8e5dc",
+    "revision": "c7905098299b9db92f4fa6814759be6e609632f7",
     "dir": "Qwen3.8-Flash-Next-NVFP4-QAD"
   },
   "dsv41": {
@@ -47,14 +47,58 @@
   },
   "qwen4-nvfp4": {
     "repo": "local-inference-lab/Qwen4-35B-A3B-NVFP4",
-    "revision": "42496ec4a707b56858943534cf3cd5b5aab93f15",
-    "dir": "Qwen4-35B-A3B-NVFP4",
+    "revision": "d4288c411cc6b413f746a7c3ff4f6d22a197766d",
+    "dir": "Qwen4-35B-A3B-NVFP4-QAD",
     "exclude": ["*.py"]
   },
   "qwen4-dflash2": {
     "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
     "revision": "162f0a55c9d0649a91eaf7d4514df15f6c5c95c8",
     "dir": "Qwen4-35B-A3B-Dflash2",
+    "exclude": ["*.py"]
+  },
+  "glimmer15": {
+    "repo": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+    "revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+    "dir": "Muse-Glimmer-1.5-30B-NVFP4",
+    "exclude": ["*.py"]
+  },
+  "glimmer15-dflash2": {
+    "repo": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+    "revision": "29586efd3008f8df8f0c6fd573ec283e3cd85e43",
+    "dir": "Muse-Glimmer-1.5-30B-NVFP4-assistant",
+    "exclude": ["*.py"]
+  },
+  "sophon-4bit": {
+    "repo": "adventists-ai/Sophon-Realtime-v2-29B-4bit",
+    "revision": "fbcda37c9e1fb5be93c45122bbda61adf7ef2e00",
+    "dir": "Sophon-Realtime-v2-29B-4bit",
+    "include": ["thinker/*", "vision/*"],
+    "exclude": ["*.py"]
+  },
+  "sophon": {
+    "repo": "adventists-ai/Sophon-Realtime-v2-29B",
+    "revision": "6c41cc54238f8db2c4e7a5f6155fc185493c6f2e",
+    "dir": "Sophon-Realtime-v2-29B",
+    "include": ["thinker/*", "vision/*", "adapters/*"],
+    "exclude": ["*.py"]
+  },
+  "sophon-voice": {
+    "repo": "adventists-ai/Sophon-Realtime-v2-29B",
+    "revision": "6c41cc54238f8db2c4e7a5f6155fc185493c6f2e",
+    "dir": "Sophon-Realtime-v2-29B-voice",
+    "include": ["talker/*", "gateway.py", "prompts/*", "live/sophon_live_v2/silero_vad.onnx", "README.md"]
+  },
+  "sophon-dflash2": {
+    "repo": "z-lab/Qwen3.8-27B-DFlash2",
+    "revision": "50307d4c4cde6860d4eee73e2547cd786fe8e8a4",
+    "dir": "Qwen3.8-27B-DFlash2",
+    "exclude": ["*.py", "assets/*"]
+  },
+  "sophon-asr": {
+    "repo": "Qwen/Qwen3-ASR-0.6B",
+    "revision": "5eb144179a02acc5e5ba31e748d22b0cf3e303b0",
+    "dir": "Qwen3-ASR-0.6B",
     "exclude": ["*.py"]
   }
 }

@@ -19,7 +19,7 @@ import re
 from array import array
 from collections import defaultdict
 from copy import copy
-from functools import lru_cache, partial
+from functools import partial
 from typing import Callable, Iterable, List, Optional, Tuple, Union
 
 import numpy as np
@@ -30,13 +30,14 @@ from transformers.activations import ACT2FN
 
 from sglang.srt.configs.qwen3_vl import Qwen3VLConfig, Qwen3VLVisionConfig
 from sglang.srt.environ import envs
-from sglang.srt.hf_transformers import get_processor
 from sglang.srt.layers.attention.vision import (
     BATCH_BUCKETS,
     FLASHINFER_MAX_SEQLEN_BUCKETS,
     FLASHINFER_WORKSPACE_SIZE_BYTES,
+    TILELANG_V100_HEAD_DIM,
     VisionAttention,
     VisionAttentionMetadata,
+    VisionTileLangV100Attention,
     prepare_vision_attention_metadata,
 )
 from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
@@ -56,7 +57,7 @@ from sglang.srt.layers.logits_processor import LogitsProcessor
 from sglang.srt.layers.pooler import Pooler, PoolingType
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
 from sglang.srt.layers.quantization.modelslim.modelslim import ModelSlimConfig
-from sglang.srt.layers.rotary_embedding import get_rope
+from sglang.srt.layers.rotary_embedding import apply_rotary_pos_emb, get_rope
 from sglang.srt.layers.utils import PPMissingLayer, get_layer_id
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -69,16 +70,16 @@ from sglang.srt.managers.mm_utils import (
 )
 from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch, PPProxyTensors
+from sglang.srt.model_loader.auto_loader import WeightsMapper
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.qwen3 import Qwen3Model
 from sglang.srt.models.utils import (
-    RotaryPosMixin,
-    WeightsMapper,
     compute_cu_seqlens_from_grid_numpy,
+    merge_block_positions,
 )
 from sglang.srt.multimodal.mm_utils import (
     materialize_multimodal_features,
-    run_dp_sharded_mrope_vision_model,
+    run_dp_sharded_vision_model_on_items,
 )
 from sglang.srt.multimodal.modality import Modality
 from sglang.srt.multimodal.transport.cuda_ipc import (
@@ -87,9 +88,16 @@ from sglang.srt.multimodal.transport.cuda_ipc import (
     RETAINED_CUDA_IPC_FEATURE_PROXY_KEY,
     CudaIpcTensorTransportProxy,
 )
+from sglang.srt.multimodal.vision_warmup import qwen_vl_warmup_items
 from sglang.srt.multimodal.vit_cuda_graph_runner import ViTCudaGraphRunner
 from sglang.srt.runtime_context import get_exec, get_mm, get_parallel
-from sglang.srt.utils import cpu_has_amx_support, is_cpu, is_npu, round_up
+from sglang.srt.utils import (
+    cpu_has_amx_support,
+    get_device_capability,
+    is_cpu,
+    is_npu,
+    round_up,
+)
 
 _is_npu = is_npu()
 graph_runners_dict = defaultdict(lambda: ViTCudaGraphRunner)
@@ -108,6 +116,63 @@ _is_cpu = is_cpu()
 # Below this image count the per-image loop beats the vectorized path (which has a
 # fixed setup cost; measured crossover ~6 on H20); both give the same result.
 _VECTORIZED_VL_POS_EMBED_MIN_IMAGES = 6
+
+# On SM70, inputs above the threshold go through the tower in slices of this many
+# patches (`Qwen3VLMoeVisionModel._forward_sliced`). 8,192 patches are a 2.1
+# megapixel picture; the processors allow 16.8 megapixels, 65,536 patches.
+_SM70_SLICED_VISION_MIN_PATCHES = 8192
+_SM70_VISION_SLICE_PATCHES = 4096
+
+
+def _slices(start: int, stop: int, size: int) -> Iterable[Tuple[int, int]]:
+    for begin in range(start, stop, size):
+        yield begin, min(begin + size, stop)
+
+
+def _pos_embed_corners(
+    h: int, w: int, num_grid_per_side: int, device: torch.device, dtype: torch.dtype
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Indices and bilinear weights of the four table entries around every
+    patch of an h x w grid, both ``[4, h * w]`` in row-major order."""
+    h_idxs = torch.linspace(
+        0, num_grid_per_side - 1, h, dtype=torch.float32, device=device
+    )
+    w_idxs = torch.linspace(
+        0, num_grid_per_side - 1, w, dtype=torch.float32, device=device
+    )
+
+    h_floor = h_idxs.to(torch.long)
+    w_floor = w_idxs.to(torch.long)
+    h_ceil = torch.clamp(h_floor + 1, max=num_grid_per_side - 1)
+    w_ceil = torch.clamp(w_floor + 1, max=num_grid_per_side - 1)
+
+    dh = h_idxs - h_floor
+    dw = w_idxs - w_floor
+
+    # Create meshgrid view for all h, w vars
+    dh_grid, dw_grid = torch.meshgrid(dh, dw, indexing="ij")
+    h_floor_grid, w_floor_grid = torch.meshgrid(h_floor, w_floor, indexing="ij")
+    h_ceil_grid, w_ceil_grid = torch.meshgrid(h_ceil, w_ceil, indexing="ij")
+
+    # original computation of weights
+    # w00 = (1 - dh_grid) * (1 - dw_grid)
+    # w01 = (1 - dh_grid) * dw_grid
+    # w10 = dh_grid * (1 - dw_grid)
+    # w11 = dh_grid * dw_grid
+    # we reuse w11 here to avoid duplicate
+    # dh_grid * dw_grid computation
+    w11 = dh_grid * dw_grid
+    w10 = dh_grid - w11
+    w01 = dw_grid - w11
+    w00 = 1 - dh_grid - w01
+
+    h_grid = torch.stack([h_floor_grid, h_floor_grid, h_ceil_grid, h_ceil_grid])
+    w_grid = torch.stack([w_floor_grid, w_ceil_grid, w_floor_grid, w_ceil_grid])
+    h_grid_idx = h_grid * num_grid_per_side
+
+    indices = (h_grid_idx + w_grid).reshape(4, -1)
+    weights = torch.stack([w00, w01, w10, w11], dim=0).reshape(4, -1)
+    return indices, weights.to(dtype=dtype)
 
 
 def _resolve_vision_parallel_group(
@@ -255,14 +320,27 @@ class Qwen3_VisionBlock(nn.Module):
     def forward(
         self,
         x: torch.Tensor,
-        cu_seqlens: torch.Tensor,
+        cu_seqlens: Optional[torch.Tensor],
         rotary_pos_emb_cos: torch.Tensor,
         rotary_pos_emb_sin: torch.Tensor,
         output_ws: Optional[torch.Tensor] = None,
         forward_metadata: Optional[VisionAttentionMetadata] = None,
         max_seqlen: Optional[torch.Tensor] = None,
         sequence_lengths: Optional[torch.Tensor] = None,
+        sequence_groups: Optional[List[List[int]]] = None,
+        slice_patches: Optional[int] = None,
     ) -> torch.Tensor:
+        if sequence_groups is not None:
+            # Not called directly: an offloader that keeps the weights on the host
+            # uploads them around `forward` only.
+            self.forward_sliced(
+                x,
+                sequence_groups,
+                rotary_pos_emb_cos,
+                rotary_pos_emb_sin,
+                slice_patches,
+            )
+            return x
         hidden_states = self.norm1(x)
         hidden_states = rearrange(hidden_states, "s b ... -> b s ...")
         attn = self.attn(
@@ -281,6 +359,55 @@ class Qwen3_VisionBlock(nn.Module):
         mlp = self.mlp(norm2)
         x += mlp
         return x
+
+    def forward_sliced(
+        self,
+        x: torch.Tensor,
+        sequence_groups: List[List[int]],
+        rotary_pos_emb_cos: torch.Tensor,
+        rotary_pos_emb_sin: torch.Tensor,
+        slice_patches: int,
+    ) -> None:
+        """`forward` on ``[patches, hidden]``, updating x in place.
+
+        Everything but attention is computed row by row, so it runs on one slice
+        at a time. Attention needs all of a sequence's Q/K/V at once: they are
+        written straight into the padded layout the Volta kernel reads, for one
+        group of whole sequences (offsets into x) at a time.
+        """
+        attn = self.attn
+        heads, head_size = attn.num_attention_heads_per_partition, attn.head_size
+        softmax_scale = attn.softmax_scale or head_size**-0.5
+        for bounds in sequence_groups:
+            first, last = bounds[0], bounds[-1]
+            qkv = x.new_zeros((3, last - first, heads, TILELANG_V100_HEAD_DIM))
+            for start, stop in _slices(first, last, slice_patches):
+                part, _ = attn.qkv_proj(self.norm1(x[start:stop]))
+                q, k, v = part.view(stop - start, 3, heads, head_size).unbind(1)
+                q, k = apply_rotary_pos_emb(
+                    q, k, rotary_pos_emb_cos[start:stop], rotary_pos_emb_sin[start:stop]
+                )
+                for target, source in zip(qkv, (q, k, v)):
+                    target[start - first : stop - first, :, :head_size] = source
+            output = attn.qkv_backend(
+                *qkv,
+                cu_seqlens=torch.tensor(
+                    [bound - first for bound in bounds],
+                    dtype=torch.int32,
+                    device=x.device,
+                ),
+                bsz=1,
+                seq_len=last - first,
+                softmax_scale=softmax_scale,
+            )
+            del qkv, target
+            for start, stop in _slices(first, last, slice_patches):
+                rows = output[start - first : stop - first, :, :head_size]
+                part, _ = attn.proj(rows.reshape(stop - start, -1))
+                x[start:stop] += part
+            del output, rows
+        for start, stop in _slices(0, x.shape[0], slice_patches):
+            x[start:stop] += self.mlp(self.norm2(x[start:stop]))
 
 
 class Qwen3VLMoeVisionPatchMerger(nn.Module):
@@ -358,7 +485,7 @@ class Qwen3VLMoeVisionPatchMerger(nn.Module):
         return x
 
 
-class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
+class Qwen3VLMoeVisionModel(nn.Module):
     def __init__(
         self,
         vision_config: Qwen3VLVisionConfig,
@@ -493,11 +620,12 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
     def rot_pos_emb(
         self, grid_thw: list[list[int]]
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        # grid_thw is a list here: build the positions directly, without
+        # vision_position_ids' extra call and tensor check per forward
         pos_ids = []
         for t, h, w in grid_thw:
-            base = self.rot_pos_ids(h, w, self.spatial_merge_size)
+            base = merge_block_positions(h, w, self.spatial_merge_size)
             pos_ids.append(base if t == 1 else base.repeat(t, 1))
-
         pos_ids = torch.cat(pos_ids, dim=0).to(self.device, non_blocking=True)
         max_grid_size = max(max(h, w) for _, h, w in grid_thw)
 
@@ -580,54 +708,17 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         return torch.cat(result_parts, dim=0)
 
     def fast_pos_embed_interpolate_from_list(self, grid_thw):
-        num_grid_per_side = self.num_grid_per_side
         m_size = self.spatial_merge_size
         hidden_dim = self.pos_embed.embedding_dim
 
         outputs = []
         for t, h, w in grid_thw:
-            h_idxs = torch.linspace(
-                0, num_grid_per_side - 1, h, dtype=torch.float32, device=self.device
+            indices, weights = _pos_embed_corners(
+                h, w, self.num_grid_per_side, self.device, self.dtype
             )
-            w_idxs = torch.linspace(
-                0, num_grid_per_side - 1, w, dtype=torch.float32, device=self.device
-            )
-
-            h_floor = h_idxs.to(torch.long)
-            w_floor = w_idxs.to(torch.long)
-            h_ceil = torch.clamp(h_floor + 1, max=num_grid_per_side - 1)
-            w_ceil = torch.clamp(w_floor + 1, max=num_grid_per_side - 1)
-
-            dh = h_idxs - h_floor
-            dw = w_idxs - w_floor
-
-            # Create meshgrid view for all h, w vars
-            dh_grid, dw_grid = torch.meshgrid(dh, dw, indexing="ij")
-            h_floor_grid, w_floor_grid = torch.meshgrid(h_floor, w_floor, indexing="ij")
-            h_ceil_grid, w_ceil_grid = torch.meshgrid(h_ceil, w_ceil, indexing="ij")
-
-            # original computation of weights
-            # w00 = (1 - dh_grid) * (1 - dw_grid)
-            # w01 = (1 - dh_grid) * dw_grid
-            # w10 = dh_grid * (1 - dw_grid)
-            # w11 = dh_grid * dw_grid
-            # we reuse w11 here to avoid duplicate
-            # dh_grid * dw_grid computation
-            w11 = dh_grid * dw_grid
-            w10 = dh_grid - w11
-            w01 = dw_grid - w11
-            w00 = 1 - dh_grid - w01
-
-            h_grid = torch.stack([h_floor_grid, h_floor_grid, h_ceil_grid, h_ceil_grid])
-            w_grid = torch.stack([w_floor_grid, w_ceil_grid, w_floor_grid, w_ceil_grid])
-            h_grid_idx = h_grid * num_grid_per_side
-
-            indices = (h_grid_idx + w_grid).reshape(4, -1)
-            weights = torch.stack([w00, w01, w10, w11], dim=0).reshape(4, -1, 1)
-            weights = weights.to(dtype=self.dtype)
 
             embeds = self.pos_embed(indices)
-            embeds *= weights
+            embeds *= weights[:, :, None]
             combined = embeds.sum(dim=0)
 
             combined = combined.reshape(
@@ -817,8 +908,12 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
                 all_weights_np[i, current_idx:end_idx] = weights[i]
             current_idx = end_idx
 
-        idx_tensor = torch.from_numpy(all_indices_np).to(device)
-        weight_tensor = torch.from_numpy(all_weights_np).to(dtype=dtype, device=device)
+        # The driver stages a pageable non-blocking copy without waiting for queued
+        # work (measured up to 2 MB); pinning it first costs more per call.
+        idx_tensor = torch.from_numpy(all_indices_np).to(device, non_blocking=True)
+        weight_tensor = (
+            torch.from_numpy(all_weights_np).to(dtype).to(device, non_blocking=True)
+        )
 
         # calculate interpolation
         pos_embeds = self.pos_embed(idx_tensor.view(-1))
@@ -904,6 +999,9 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
                 return self.forward_with_npu_graph(x, grid_thw)
             return self.forward_with_cuda_graph(x, grid_thw)
 
+        if self.slices_input(x.shape[0]):
+            return self._forward_sliced([x], grid_thw)
+
         x = x.to(device=self.device, dtype=self.dtype, non_blocking=True)
         x = self.patch_embed(x)
 
@@ -972,9 +1070,14 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         else:
             cu_seqlens = cu_seqlens.to("cpu")
 
+        # SDPA reads the host offsets instead of copying cu_seqlens back in every block.
+        actual_seq_lengths_cpu = None
+        if not _is_npu and get_mm().mm_attention_backend == "sdpa":
+            actual_seq_lengths_cpu = token_cu_seqlens[1:].tolist()
         forward_metadata = prepare_vision_attention_metadata(
             cu_seqlens,
             device=self.device,
+            actual_seq_lengths_cpu=actual_seq_lengths_cpu,
             packed_indptrs=packed_indptrs,
             sequence_lengths=flashinfer_sequence_lengths,
             flashinfer_max_seqlen=flashinfer_max_seqlen,
@@ -1005,6 +1108,113 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
             [x] + deepstack_feature_lists, dim=1
         )  # [seq_len, hidden_size * (1 + depth_of_deepstack)]
         return hidden_states
+
+    def slices_input(self, num_patches: int) -> bool:
+        """Whether an input of this size takes `_forward_sliced`.
+
+        Every rank must answer alike: the slices set the shapes of the TP
+        reductions.
+        """
+        if num_patches <= _SM70_SLICED_VISION_MIN_PATCHES or not len(self.blocks):
+            return False
+        attn = self.blocks[0].attn
+        return (
+            isinstance(attn.qkv_backend, VisionTileLangV100Attention)
+            and attn.takes_plain_qkv
+            and attn.head_size <= TILELANG_V100_HEAD_DIM
+            and self.dtype == torch.float16
+            and self.device.type == "cuda"
+            and get_device_capability() == (7, 0)
+            and not envs.SGLANG_VIT_ENABLE_CUDA_GRAPH.get()
+        )
+
+    def _forward_sliced(
+        self, features: List[torch.Tensor], grid_thw: Union[torch.Tensor, list]
+    ) -> torch.Tensor:
+        """`forward` with little GPU memory beyond the hidden states.
+
+        The KV pool leaves a few hundred MiB per card. A 3840x2160 picture is
+        32,640 patches and the largest allowed one 65,536: whole-picture
+        temporaries (pixels, four position embeddings per patch, MLP and
+        attention copies) needed 840 MiB and over 1.4 GiB. ``features`` are the
+        pixel rows, on the host or the GPU; only one slice is uploaded at a time.
+        """
+        grid = grid_thw if isinstance(grid_thw, list) else grid_thw.tolist()
+        size = _SM70_VISION_SLICE_PATCHES
+        num_patches = sum(feature.shape[0] for feature in features)
+        x = torch.empty(
+            (num_patches, self.hidden_size), dtype=self.dtype, device=self.device
+        )
+        offset = 0
+        for feature in features:
+            for start, stop in _slices(0, feature.shape[0], size):
+                pixels = feature[start:stop].to(device=self.device, dtype=self.dtype)
+                x[offset + start : offset + stop] = self.patch_embed(pixels)
+            offset += feature.shape[0]
+
+        # Position embeddings: put the small index and weight tables into the
+        # tower's patch order, then look up and sum slice by slice.
+        merge = self.spatial_merge_size
+        corners = []
+        for t, h, w in grid:
+            corners.append(
+                [
+                    table.view(4, h // merge, merge, w // merge, merge)
+                    .permute(0, 1, 3, 2, 4)
+                    .reshape(4, -1)
+                    .repeat(1, t)
+                    for table in _pos_embed_corners(
+                        h, w, self.num_grid_per_side, self.device, self.dtype
+                    )
+                ]
+            )
+        indices, weights = (torch.cat(tables, dim=1) for tables in zip(*corners))
+        assert indices.shape[1] == num_patches, (indices.shape, num_patches)
+        for start, stop in _slices(0, num_patches, size):
+            embeds = self.pos_embed(indices[:, start:stop])
+            embeds *= weights[:, start:stop, None]
+            x[start:stop] += embeds.sum(dim=0)
+        del corners, indices, weights, embeds
+
+        cos, sin = self.rot_pos_emb(grid)
+        if cos.size(-1) * 2 == self.blocks[0].attn.head_size:
+            cos = torch.cat([cos, cos], dim=-1)
+            sin = torch.cat([sin, sin], dim=-1)
+
+        # Attention stays within a frame. Frames share a group up to one slice,
+        # so a long video needs no more attention memory than its largest frame.
+        groups = [[0]]
+        for t, h, w in grid:
+            for _ in range(t):
+                stop = groups[-1][-1] + h * w
+                if len(groups[-1]) > 1 and stop - groups[-1][0] > size:
+                    groups.append([groups[-1][-1]])
+                groups[-1].append(stop)
+
+        # Rows of a slice must be whole merge units for the mergers.
+        merge_size = size // self.spatial_merge_unit * self.spatial_merge_unit
+
+        def merged(merger: nn.Module) -> torch.Tensor:
+            output = None
+            for start, stop in _slices(0, num_patches, merge_size):
+                part = merger(x[start:stop])
+                if output is None:
+                    rows = num_patches // self.spatial_merge_unit
+                    output = part.new_empty((rows, part.shape[-1]))
+                begin = start // self.spatial_merge_unit
+                output[begin : begin + part.shape[0]] = part
+            return output
+
+        deepstack_features = []
+        for layer_num, block in enumerate(self.blocks):
+            block(x, None, cos, sin, sequence_groups=groups, slice_patches=size)
+            if layer_num in self.deepstack_visual_indexes:
+                merger = self.deepstack_merger_list[len(deepstack_features)]
+                deepstack_features.append(merged(merger))
+        output = merged(self.merger)
+        if deepstack_features:
+            output = torch.cat([output] + deepstack_features, dim=1)
+        return output
 
     def forward_with_npu_graph(
         self,
@@ -1044,7 +1254,7 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         if not isinstance(cu_seqlens, torch.Tensor):
             cu_seqlens = torch.tensor(cu_seqlens, device=x.device, dtype=torch.int32)
         else:
-            cu_seqlens = cu_seqlens.to(device=x.device, dtype=torch.int32)
+            cu_seqlens = cu_seqlens.to(torch.int32).to(x.device, non_blocking=True)
         cu_seqlens = cu_seqlens.contiguous()
 
         return self.graph_runners.run(
@@ -1119,9 +1329,6 @@ class Qwen3VLMoeVisionModel(nn.Module, RotaryPosMixin):
         # compute cu_seqlens
         cu_seqlens = compute_cu_seqlens_from_grid_numpy(grid_thw)
         return x, cu_seqlens, rotary_pos_emb_cos, rotary_pos_emb_sin
-
-
-cached_get_processor = lru_cache(get_processor)
 
 
 class Qwen3LLMModel(Qwen3Model):
@@ -1274,6 +1481,10 @@ def check_not_image_generation_head(name: str) -> None:
 
 class Qwen3VLForConditionalGeneration(nn.Module):
     supports_cuda_vmm_feature_transport = True
+    # Vision attention, position embedding and rotary are per temporal patch, so
+    # a long video is encoded one temporal patch per frame group. Read from this
+    # class only: a subclass declares it once validated.
+    video_frame_group_temporal_patches = 1
 
     # To ensure correct weight loading and mapping.
     hf_to_sglang_mapper = WeightsMapper(
@@ -1315,8 +1526,10 @@ class Qwen3VLForConditionalGeneration(nn.Module):
                 vision_quant_config.apply_weight_name_mapper(
                     Qwen3VLForConditionalGeneration.hf_to_sglang_mapper
                 )
+            # MoE and Qwen3.5 keep only the text config in self.config.
+            self.vision_config = config.vision_config
             self.visual = Qwen3VLMoeVisionModel(
-                config.vision_config,
+                self.vision_config,
                 # NOTE: Qwen3-VL vision encoder currently supports BitsAndBytes 4-bit quantization.
                 # Other quantization methods (e.g., GPTQ, AWQ) are untested and may not be supported.
                 quant_config=vision_quant_config,
@@ -1397,6 +1610,14 @@ class Qwen3VLForConditionalGeneration(nn.Module):
         # For EAGLE3 support
         self.capture_aux_hidden_states = False
 
+    def video_embedding_bytes_per_token(self) -> int:
+        # The weights' element size; a quantized tower can only make this an underestimate.
+        return self.visual.out_hidden_size * self.visual.dtype.itemsize
+
+    # Opt-in for the prefill graph runner's DeepStack replay slot; 0 means no slot.
+    def get_num_deepstack_embeddings(self) -> int:
+        return self.num_deepstack_embeddings
+
     def separate_deepstack_embeds(self, embedding):
         assert embedding.shape[-1] % (1 + self.num_deepstack_embeddings) == 0, (
             f"hidden_state of {embedding.shape} should be divisible by ({1 + self.num_deepstack_embeddings})"
@@ -1425,6 +1646,15 @@ class Qwen3VLForConditionalGeneration(nn.Module):
             _require_vision(self)
         return pad_mm_tokens(input_ids, mm_inputs)
 
+    def vision_warmup_items(self, *, num_images: int) -> List[MultimodalDataItem]:
+        if self.visual is None or not self.pp_group.is_first_rank:
+            return []
+        return qwen_vl_warmup_items(
+            vision_config=self.vision_config,
+            num_images=num_images,
+            device=self.visual.device,
+        )
+
     def get_image_feature(self, items: List[MultimodalDataItem]) -> torch.Tensor:
         _require_vision(self)
         image_grid_thw = torch.concat([item.image_grid_thw for item in items], dim=0)
@@ -1440,14 +1670,28 @@ class Qwen3VLForConditionalGeneration(nn.Module):
     ) -> torch.Tensor:
         assert grid_thw.dim() == 2, grid_thw.dim()
         if self.use_data_parallel:
-            return run_dp_sharded_mrope_vision_model(
+            return run_dp_sharded_vision_model_on_items(
+                items,
                 self.visual,
-                None,
                 grid_thw.tolist(),
                 rope_type="rope_3d",
                 load_local_pixel_values=partial(self._materialize_visual_items, items),
                 pixel_values_device=self.visual.device,
                 pixel_values_dtype=self.visual.dtype,
+            )
+        if (
+            isinstance(self.visual, Qwen3VLMoeVisionModel)
+            and all(
+                isinstance(item.feature, torch.Tensor) and item.feature.is_cpu
+                for item in items
+            )
+            and self.visual.slices_input(
+                sum(item.feature.shape[0] for item in items)
+            )
+        ):
+            # The tower uploads a slice at a time; keep the pixels on the host.
+            return self.visual._forward_sliced(
+                [item.feature for item in items], grid_thw
             )
         pixel_values, borrowed_items, packed_ready = self._materialize_visual_items(
             items, range(len(items)), preserve_for_reprefill=True

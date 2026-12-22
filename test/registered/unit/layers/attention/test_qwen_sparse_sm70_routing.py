@@ -182,8 +182,8 @@ def test_dense_prefill_retains_mtp_seed_indices(monkeypatch, capture, compressed
             indices
         ),
     )
+    backend.resolve = lambda forward_mode: backend
     monkeypatch.setattr(qwen4_exp, "get_attn_backend", lambda: backend)
-    monkeypatch.setattr(glue, "resolve_qsa_sparse_backend", lambda backend: backend)
     monkeypatch.setattr(glue, "get_qsa_indexer_metadata", lambda *args: object())
     monkeypatch.setattr(
         qwen_sparse_attn_backend, "use_sm70_qsa_dense_prefill", lambda *args: True
@@ -194,7 +194,7 @@ def test_dense_prefill_retains_mtp_seed_indices(monkeypatch, capture, compressed
         layer,
         hidden_states=torch.zeros((3, 2560)),
         positions=torch.arange(3),
-        forward_batch=SimpleNamespace(),
+        forward_batch=SimpleNamespace(forward_mode=ForwardMode.EXTEND),
     )
     assert calls == [compressed and not capture]
     if capture:
@@ -217,6 +217,7 @@ def test_dense_prefill_selection_skip_still_updates_keys():
         get_token_to_batch_idx=lambda: torch.zeros(3, dtype=torch.int32),
         pending_ring_slots=slots,
         token_to_kv_pool=object(),
+        prefill_tp_layout=None,
     )
     indexer = SimpleNamespace(
         index_n_heads=4,
@@ -261,6 +262,8 @@ class _PrefillBackend:
     """The parts of QwenSparseAttnBackend that its SM70 chunk-prefill route reads."""
 
     _sm70_sparse_prefill_logged = True
+    forward_metadata = None
+    qsa_profile = None
     _is_speculative_paged_mode = staticmethod(
         QwenSparseAttnBackend._is_speculative_paged_mode
     )

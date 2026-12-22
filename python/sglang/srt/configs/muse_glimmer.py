@@ -52,8 +52,21 @@ class MuseGlimmerVisionConfig(PretrainedConfig):
         pos_emb_width: int = 32,
         rope_theta: float = 10000.0,
         head_dim: Optional[int] = None,
+        # 1.5: row-major position lookup, and videos average-pooled by
+        # sqrt(ratio) per side after the last layer.
+        use_ij_pos_encoding: bool = False,
+        video_compression_ratio: int = 1,
         **kwargs,
     ):
+        if math.isqrt(max(video_compression_ratio, 0)) ** 2 != max(
+            video_compression_ratio, 1
+        ):
+            raise ValueError(
+                "video_compression_ratio must be a positive perfect square, "
+                f"got {video_compression_ratio}"
+            )
+        self.use_ij_pos_encoding = use_ij_pos_encoding
+        self.video_compression_ratio = video_compression_ratio
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
         self.num_hidden_layers = num_hidden_layers

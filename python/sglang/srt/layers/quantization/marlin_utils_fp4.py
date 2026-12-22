@@ -6,6 +6,7 @@ from typing import Callable, Optional
 
 import torch
 
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.marlin_utils import (
     USE_FP32_REDUCE_DEFAULT,
     _sm70_marlin_v100_gemm_op,
@@ -94,6 +95,17 @@ def apply_fp4_marlin_linear(
 ) -> torch.Tensor:
     if input.dtype not in (torch.float16, torch.bfloat16):
         raise RuntimeError("FP4 Marlin requires FP16 or BF16 activations.")
+
+    if weight.dtype == torch.int64 and weight.dim() == 3:
+        # One packed copy, made by prepare_nvfp4_layer_for_marlin under
+        # SGLANG_OPT_SM70_NVFP4_DENSE (no Marlin weight exists for this layer).
+        # SM70 has two NVFP4 GEMVs: this path (its own copy, up to 128 rows,
+        # row-exact) and the GLM GEMV below (Marlin's weight plus a second pack
+        # for 1-4 rows; GLM-5.3, Qwen and Hy4 run it, none of them A/B'd on the
+        # dense copy yet). Moving them over and retiring one is a follow-up.
+        return _apply_sm70_nvfp4_dense(
+            input, weight, weight_global_scale, size_n, size_k, bias
+        )
 
     reshaped_x = input.reshape(-1, input.shape[-1])
     out_shape = input.shape[:-1] + (size_n,)
@@ -201,6 +213,78 @@ def apply_fp4_marlin_linear(
     return output.reshape(out_shape)
 
 
+def _sm70_nvfp4_dense_eligible(layer: torch.nn.Module, param_dtype) -> bool:
+    """Coverage of the SM70 dense path: opt-in, SM70, fp16 activations, ModelOpt
+    NVFP4 (uint8 codes [N, K/2], e4m3 scales [N, K/16], one global scale), no
+    bias. Everything else keeps Marlin."""
+    if not envs.SGLANG_OPT_SM70_NVFP4_DENSE.get() or param_dtype != torch.float16:
+        return False
+    weight, scale = layer.weight, layer.weight_scale
+    bias = getattr(layer, "bias", None)
+    if (
+        not weight.is_cuda
+        or weight.dtype != torch.uint8
+        or weight.dim() != 2
+        or scale.dtype != torch.float8_e4m3fn
+        or tuple(scale.shape) != (weight.shape[0], weight.shape[1] // 8)
+        or weight.shape[1] % 8 != 0
+        or layer.weight_global_scale.numel() != 1
+        or (bias is not None and bias.numel() > 0)
+    ):
+        return False
+    from sglang.kernels.ops.gemm.sm70_nvfp4_dense import (
+        sm70_nvfp4_dense_available,
+    )
+
+    return sm70_nvfp4_dense_available(weight.device)
+
+
+def _prepare_nvfp4_layer_for_sm70_dense(layer: torch.nn.Module) -> None:
+    """Replace the checkpoint weight and scales with one packed copy (1.125x the
+    codes); no Marlin copy is made."""
+    from sglang.kernels.ops.gemm.sm70_nvfp4_dense import (
+        dense_buffers,
+        pack_nvfp4_dense,
+    )
+
+    packed = pack_nvfp4_dense(layer.weight.data, layer.weight_scale.data)
+    device = packed.device
+    # The kernels take Marlin's processed global scale (checkpoint value * 2^7).
+    global_scale = layer.weight_global_scale.data.float().reshape(1) * 128.0
+    layer.weight = torch.nn.Parameter(packed, requires_grad=False)
+    layer.weight_scale = torch.nn.Parameter(
+        torch.empty(0, dtype=torch.uint8, device=device), requires_grad=False
+    )
+    layer.weight_global_scale = torch.nn.Parameter(
+        global_scale.contiguous(), requires_grad=False
+    )
+    layer.workspace = torch.empty(0, dtype=torch.int32, device=device)
+    # Shared scratch, allocated here so it exists before CUDA graph capture.
+    dense_buffers(device)
+
+
+def _apply_sm70_nvfp4_dense(
+    input: torch.Tensor,
+    weight: torch.Tensor,
+    weight_global_scale: torch.Tensor,
+    size_n: int,
+    size_k: int,
+    bias: torch.Tensor | None,
+) -> torch.Tensor:
+    from sglang.kernels.ops.gemm.sm70_nvfp4_dense import (
+        dense_buffers,
+        sm70_nvfp4_dense_linear,
+    )
+
+    if bias is not None and bias.numel() > 0:
+        raise RuntimeError("the SM70 NVFP4 dense path takes no bias")
+    x = input.reshape(-1, size_k)
+    out = sm70_nvfp4_dense_linear(
+        x, weight, weight_global_scale, size_n, dense_buffers(x.device)
+    )
+    return out.reshape(input.shape[:-1] + (size_n,))
+
+
 def prepare_nvfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
     if getattr(layer, "quant_config", None) is not None:
         group_size = layer.quant_config.group_size
@@ -215,6 +299,10 @@ def prepare_nvfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
 
     assert layer.weight.shape == (part_size_n, part_size_k // 2)
 
+    if _sm70_nvfp4_dense_eligible(layer, param_dtype):
+        _prepare_nvfp4_layer_for_sm70_dense(layer)
+        return
+
     # Marlin accepts either N%64/K%128 or N%128/K%64. Select the smaller
     # padded shape, matching vLLM's marlin_padded_nk helper.
     padded_size_n, padded_size_k = min(
@@ -224,6 +312,19 @@ def prepare_nvfp4_layer_for_marlin(layer: torch.nn.Module) -> None:
         ),
         key=lambda nk: (nk[0] * nk[1], nk[0] + nk[1]),
     )
+    if (
+        getattr(layer, "sm70_pad_n_for_gemv", False)
+        and _sm70_marlin_v100_repack_ops()[0] is not None
+    ):
+        # Zero rows up to the batch-1..4 GEMV's 256-column granule: the GEMV
+        # reads Marlin's layout only in whole 256-column chunks, and Marlin
+        # alone runs a 128-wide shard (one KV head) as a single block.
+        from sglang.kernels.ops.gemm.sm70_glm_nvfp4_gemv import (
+            sm70_glm_nvfp4_gemv_available,
+        )
+
+        if sm70_glm_nvfp4_gemv_available():
+            padded_size_n = (padded_size_n + 255) // 256 * 256
 
     if (padded_size_n, padded_size_k) != (part_size_n, part_size_k):
         pad_rows = padded_size_n - part_size_n
@@ -503,6 +604,11 @@ def _repack_moe_fp4_weight_for_marlin(
     return torch.stack(tensor_list)
 
 
+# Input scale bytes per chunk of experts. Measured on 256 experts of
+# [1024, 128] BF16 scales: peak extra memory below the per-expert loop's.
+_SCALE_CHUNK_BYTES = 4 * 1024 * 1024
+
+
 def _permute_moe_fp4_scales_for_marlin(
     scales: torch.Tensor,
     *,
@@ -512,17 +618,27 @@ def _permute_moe_fp4_scales_for_marlin(
     group_size: int,
     process_scales: Callable[[torch.Tensor], torch.Tensor],
 ) -> torch.Tensor:
-    tensor_list = []
-    for i in range(num_experts):
-        scale = scales[i].T.contiguous()
+    # The permutation and every process_scales work on whole rows of one expert,
+    # so a chunk of experts goes through at once: a few host syncs per chunk, not
+    # per expert. Chunks bound the temporaries to about _SCALE_CHUNK_BYTES each.
+    expert_bytes = scales[0].numel() * scales.element_size()
+    chunk = max(1, _SCALE_CHUNK_BYTES // expert_bytes)
+    out = None
+    for start in range(0, num_experts, chunk):
+        end = min(start + chunk, num_experts)
+        scale = scales[start:end].transpose(1, 2).contiguous()
         marlin_scales = marlin_permute_scales(
             s=scale,
             size_k=size_k,
             size_n=size_n,
             group_size=group_size,
         )
-        tensor_list.append(process_scales(marlin_scales))
-    return torch.stack(tensor_list)
+        processed = process_scales(marlin_scales)
+        processed = processed.reshape(end - start, -1, processed.shape[-1])
+        if out is None:
+            out = processed.new_empty((num_experts, *processed.shape[1:]))
+        out[start:end] = processed
+    return out
 
 
 def _use_sm70_mxfp4_marlin_pack() -> bool:

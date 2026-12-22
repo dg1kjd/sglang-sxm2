@@ -9,63 +9,29 @@ import torch
 from torch import nn
 from transformers import PretrainedConfig
 
+from sglang.srt.configs.model_execution import target_model_quantization
 from sglang.srt.environ import envs
 from sglang.srt.eplb.expert_distribution import get_global_expert_distribution_recorder
 from sglang.srt.layers import layernorm_sp
 from sglang.srt.layers.dp_attention import is_dp_attention_enabled
 from sglang.srt.layers.layernorm import GemmaRMSNorm
-from sglang.srt.layers.logits_processor import LogitsProcessor
+from sglang.srt.layers.logits_processor import LogitsProcessor, LogitsProcessorOutput
+from sglang.srt.layers.moe.utils import get_num_fused_shared_experts
 from sglang.srt.layers.quantization.base_config import QuantizationConfig
-from sglang.srt.layers.quantization.utils import get_dynamic_override
 from sglang.srt.layers.utils.common import add_prefix
 from sglang.srt.layers.vocab_parallel_embedding import ParallelLMHead
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.models.qwen3_5_mtp import Qwen3_5ForCausalLMMTP
 from sglang.srt.models.qwen4_exp import Qwen4ExpModel
 from sglang.srt.runtime_context import get_parallel
-from sglang.srt.server_args import get_global_server_args
 from sglang.srt.utils import is_npu
 
 logger = logging.getLogger(__name__)
 
 
-def _is_mtp_dynamically_unquantized(quant_config, prefix: str) -> bool:
-    dynamic = getattr(quant_config, "dynamic", None)
-    return bool(dynamic) and get_dynamic_override(quant_config, prefix) is False
-
-
-def _mtp_quant_config(quant_config):
-    """The quantization the MTP module itself is built with.
-
-    RadixArk's ModelOpt FP4 checkpoint excludes the complete MTP module and
-    stores it in BF16. Inferact's variant excludes the dense MTP projections
-    but provides the MTP experts in NVFP4. Preserve ModelOpt quantization for
-    the latter so the per-layer exclusion rules can select the right methods.
-    """
-    if quant_config and quant_config.get_name() == "modelopt_fp4":
-        if quant_config.is_layer_excluded("mtp.layers.0.mlp.experts"):
-            return None
-        return quant_config
-    if (
-        is_npu()
-        and get_global_server_args().speculative_draft_model_quantization is None
-    ):
-        return None
-    if quant_config and quant_config.get_name() == "quark":
-        exclude_layers = getattr(quant_config, "exclude_layers", [])
-        if any(
-            isinstance(layer, str) and layer.startswith("mtp.")
-            for layer in exclude_layers
-        ):
-            return None
-    if quant_config and _is_mtp_dynamically_unquantized(
-        quant_config, add_prefix("mtp", "")
-    ):
-        return None
-    return quant_config
-
-
 class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
+    draft_extend_hidden_only = False
+
     def __init__(
         self,
         config: PretrainedConfig,
@@ -89,6 +55,8 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         self.config = config
         self.quant_config = quant_config
         self.pp_group = get_parallel().pp_group
+        # A fused shared expert is loaded into routed slot `num_experts`.
+        self.num_fused_shared_experts = get_num_fused_shared_experts()
         self.hidden_size = config.hidden_size
         self.hc_count = config.hc_count
         # The draft passes the fused HC stream in the inputs_embeds position.
@@ -163,8 +131,17 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
         return self.fc(torch.cat((input_embeds, hidden_states), dim=-1))
 
     def _npu_quant_context(self):
-        # NPU-only quant context; the V100 fork has no NPU backend.
-        return ExitStack()
+        exit_stack = ExitStack()
+        if (
+            is_npu()
+            and self.quant_config is None
+            and target_model_quantization() is not None
+        ):
+            exit_stack.enter_context(envs.SGLANG_DEEPEP_BF16_DISPATCH.override(True))
+            exit_stack.enter_context(
+                envs.DEEP_NORMAL_MODE_USE_INT8_QUANT.override(False)
+            )
+        return exit_stack
 
     def _prepare_input_embeds(
         self,
@@ -233,18 +210,13 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                 hidden_states = self._mtp_input_fusion(input_embeds, hidden_states)
 
             with get_global_expert_distribution_recorder().disable_this_region():
-                model_output = self.model(
+                hidden_states, hc_hidden_states, _ = self.model(
                     input_ids,
                     positions,
                     forward_batch,
                     hidden_states,
                 )
 
-            hc_hidden_states = None
-            if isinstance(model_output, tuple):
-                hidden_states, hc_hidden_states = model_output
-            else:
-                hidden_states = model_output
             if hc_hidden_states is not None and layernorm_sp.runs_sp(
                 forward_batch.forward_mode, input_ids.shape[0]
             ):
@@ -254,9 +226,16 @@ class Qwen4ExpForCausalLMMTP(Qwen3_5ForCausalLMMTP):
                     hc_hidden_states, num_tokens=input_ids.shape[0]
                 )
 
-        logits_output = self.logits_processor(
-            input_ids, hidden_states, self.lm_head, forward_batch
-        )
+        if (
+            self.draft_extend_hidden_only
+            and hc_hidden_states is not None
+            and forward_batch.forward_mode.is_draft_extend_v2()
+        ):
+            logits_output = LogitsProcessorOutput(next_token_logits=None)
+        else:
+            logits_output = self.logits_processor(
+                input_ids, hidden_states, self.lm_head, forward_batch
+            )
         self._set_hc_logits_hidden_states(
             logits_output, hc_hidden_states, forward_batch
         )

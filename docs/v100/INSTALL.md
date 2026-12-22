@@ -36,7 +36,7 @@ sudo apt-get install -y build-essential ca-certificates cmake curl ffmpeg git \
 `libssl-dev` is needed at run time as well: at its first start, Qwen's disk
 cache compiles a hash extension against OpenSSL, and without the headers the
 engine stops. ffmpeg is for MiniMax-H3, jq for its examples. SGLang's Rust
-extensions need rustc 1.85 or newer; if the distribution's is older, install
+extensions need rustc 1.92 or newer; if the distribution's is older, install
 one with rustup.
 
 ### CUDA
@@ -128,12 +128,12 @@ target the CUDA 13 stack; letting pip resolve freely pulls cu13 wheels and
 breaks Volta support. `requirements.txt` pins the exact validated cu12 set.
 
 Then install SGLang itself, still without dependency resolution. This builds
-SGLang's Rust extensions, so it needs Rust 1.85 or newer (`rustup` if the
+SGLang's Rust extensions, so it needs Rust 1.92 or newer (`rustup` if the
 distro's `cargo` is older). The Rust radix tree requires torch 2.11 or newer
 and is optional (the Python tree is the default), so leave it out:
 
 ```bash
-SGLANG_BUILD_RUST_EXTS=grpc,multimodal,server \
+SGLANG_BUILD_RUST_EXTS=multimodal,server \
   pip install --no-deps --no-build-isolation -e python/
 ```
 
@@ -297,10 +297,10 @@ ulimit -l      # in the new login: unlimited
 
 The systemd unit and the Docker services set this themselves.
 
-First launch compiles the sm70 JIT kernels; expect several minutes. Later
-launches reuse the builds under `~/.cache/sglang`. The first long prompts
-compile a few more kernels, about 10 s for each new size: Qwen3.8's first
-245k-token prompt took 138 s instead of 58 s.
+The first launch of each model compiles its sm70 JIT kernels; expect up to 16
+minutes. Later launches reuse the builds under `~/.cache/sglang`. The first
+long prompts compile a few more kernels, about 10 s for each new size:
+Qwen3.8's first 245k-token prompt took 138 s instead of 58 s.
 
 Ready when the log says:
 
@@ -408,8 +408,9 @@ MODELS_DIR=/data/models docker compose -f docker/v100-compose.yaml up glm53
 A bare `docker compose build` builds nothing, because every service is behind
 a profile. Start one language model at a time; they share port 11435. The first
 launch of each model compiles its JIT kernels into the `sglang-sxm2-jit`
-volume, about 10 minutes for GLM; later launches start from the cache. The
-first long prompts after that compile a few more, about 10 s for each new size.
+volume: about 10 minutes for GLM, 12 for Muse Glimmer, 16 for Qwen4; later
+launches start from the cache. The first long prompts after that compile a few
+more, about 10 s for each new size.
 
 A service whose checkpoint directory does not exist under `MODELS_DIR`
 downloads it first, at the revision in `scripts/v100_weights.json`, and checks

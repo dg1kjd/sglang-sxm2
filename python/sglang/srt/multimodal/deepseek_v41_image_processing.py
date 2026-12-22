@@ -17,7 +17,7 @@ from urllib.request import urlopen
 import numpy as np
 import torch
 import torch.nn.functional as F
-from PIL import Image, ImageOps
+from PIL import Image
 
 IMAGE_START, IMAGE, IMAGE_NEW_LINE, IMAGE_END = range(4)
 
@@ -139,17 +139,17 @@ def load_image(record, args):
     """Load and transform one image record into ViT patches."""
     p = args.vision_patch_size
     image = decode_image(record)
-    n_llm_h, n_llm_w, best_height, best_width = plan_image_grid(
-        image.width, image.height, args
-    )
+    plan, n_llm_h, n_llm_w = _plan_image_resize(image.width, image.height, args)
+    best_height, best_width = plan["height"], plan["width"]
     n_vit_h, n_vit_w = best_height // p, best_width // p
-    if (
-        args.vision_max_wh_ratio is not None
-        and image.width >= args.vision_max_wh_ratio * image.height
-    ):
-        image = image.resize((best_width, best_height))
+    resized = image.resize(
+        (plan["resize_w"], plan["resize_h"]), resample=Image.Resampling.BICUBIC
+    )
+    if resized.size == (best_width, best_height):
+        image = resized
     else:
-        image = ImageOps.pad(image, (best_width, best_height), color=(127, 127, 127))
+        image = Image.new("RGB", (best_width, best_height), (127, 127, 127))
+        image.paste(resized, (plan["left"], plan["top"]))
     x = torch.from_numpy(np.asarray(image, dtype=np.float32)).permute(2, 0, 1) / 255
     x = ((x - 0.5) / 0.5).to(torch.bfloat16)
     patches = (
@@ -168,19 +168,18 @@ def image_token_types(n_llm_h: int, n_llm_w: int) -> torch.Tensor:
     return torch.tensor(types, dtype=torch.int64)
 
 
-def prepare_image(record, args):
-    image = decode_image(record)
-    lh, lw, height, width = plan_image_grid(image.width, image.height, args)
+def _plan_image_resize(image_width, image_height, args):
+    lh, lw, height, width = plan_image_grid(image_width, image_height, args)
     stretch = (
         args.vision_max_wh_ratio is not None
-        and image.width >= args.vision_max_wh_ratio * image.height
+        and image_width >= args.vision_max_wh_ratio * image_height
     )
     resize_h, resize_w = height, width
     if not stretch:
-        if image.width / image.height > width / height:
-            resize_h = round(image.height / image.width * width)
-        elif image.width / image.height < width / height:
-            resize_w = round(image.width / image.height * height)
+        if image_width / image_height > width / height:
+            resize_h = max(1, round(image_height / image_width * width))
+        elif image_width / image_height < width / height:
+            resize_w = max(1, round(image_width / image_height * height))
     plan = {
         "height": height,
         "width": width,
@@ -190,6 +189,12 @@ def prepare_image(record, args):
         "left": round((width - resize_w) / 2),
         "patch_size": args.vision_patch_size,
     }
+    return plan, lh, lw
+
+
+def prepare_image(record, args):
+    image = decode_image(record)
+    plan, lh, lw = _plan_image_resize(image.width, image.height, args)
     return np.array(image, dtype=np.uint8), plan, lh, lw
 
 
@@ -222,6 +227,10 @@ def materialize_image_gpu(pixels: torch.Tensor, plan: dict) -> torch.Tensor:
     # between passes and can diverge substantially on high-contrast images.
     for size in ((x.shape[-2], target[1]), target):
         if x.shape[-2:] != size:
+            # The contiguous antialiased resize can read incorrect values
+            # when resizing a single column. Use the channels-last path there.
+            if x.shape[-1] == 1:
+                x = x.to(memory_format=torch.channels_last)
             x = (
                 F.interpolate(
                     x, size=size, mode="bicubic", align_corners=False, antialias=True

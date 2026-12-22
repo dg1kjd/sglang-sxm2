@@ -7,6 +7,7 @@ including content format detection and message processing.
 import logging
 
 import jinja2
+import jinja2.meta
 import transformers.utils.chat_template_utils as hf_chat_utils
 
 from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS, ImageData, VideoData
@@ -14,6 +15,14 @@ from sglang.srt.multimodal.media_io import GLM_MEDIA_CONFIG_KEYS, ImageData, Vid
 logger = logging.getLogger(__name__)
 
 MEDIA_URL_PART_TYPES = ("image_url", "input_image", "video_url", "audio_url")
+
+# vLLM's prompt placeholders for Qwen3.5 pictures / video and DuplexJev audio,
+# used by the "vllm_string" content format (SGLANG_VLLM_CHAT_COMPAT).
+VLLM_STRING_PLACEHOLDERS = {
+    "image": "<|vision_start|><|image_pad|><|vision_end|>",
+    "video": "<|vision_start|><|video_pad|><|vision_end|>",
+    "audio": "<|audio|>",
+}
 
 # ============================================================================
 # JINJA TEMPLATE CONTENT FORMAT DETECTION
@@ -180,6 +189,16 @@ def jinja_template_may_reorder_tool_results(chat_template: str) -> bool:
     return False
 
 
+def jinja_template_reads_variable(chat_template: str, name: str) -> bool:
+    """Whether the template reads the top-level render variable ``name``."""
+    if not isinstance(chat_template, str):
+        return False
+    jinja_ast = _try_extract_ast(chat_template)
+    return jinja_ast is not None and name in jinja2.meta.find_undeclared_variables(
+        jinja_ast
+    )
+
+
 def jinja_template_reads_reasoning_content(chat_template: str) -> bool:
     if not isinstance(chat_template, str):
         return False
@@ -239,6 +258,21 @@ def process_content_for_template_format(
     if not isinstance(msg_dict.get("content"), list):
         # Already a string or None, no processing needed
         return {k: v for k, v in msg_dict.items() if v is not None}
+
+    # Templates read prior-turn reasoning from reasoning_content, not from content
+    # parts, so fold assistant thinking parts into it unless it is set, even to "".
+    if (
+        msg_dict.get("role") == "assistant"
+        and msg_dict.get("reasoning_content") is None
+    ):
+        thinking = [
+            chunk["thinking"] if chunk.get("thinking") is not None else chunk["text"]
+            for chunk in msg_dict["content"]
+            if isinstance(chunk, dict)
+            and chunk.get("type") in ("thinking", "reasoning")
+        ]
+        if thinking:
+            msg_dict = {**msg_dict, "reasoning_content": "".join(thinking)}
 
     if content_format == "openai" or use_dpsk_v32_encoding:
         # OpenAI format: preserve structured content list, normalize types
@@ -322,6 +356,9 @@ def process_content_for_template_format(
             new_msg["content"] = processed_content_parts
         return new_msg
 
+    elif content_format == "vllm_string":
+        return _vllm_string_content(msg_dict, image_data, video_data, audio_data)
+
     elif content_format == "string":
         # String format: flatten to text only (for templates like DeepSeek)
         text_parts = []
@@ -339,3 +376,58 @@ def process_content_for_template_format(
 
     else:
         raise ValueError(f"Invalid content format: {content_format}")
+
+
+def _vllm_string_content(
+    msg_dict: dict, image_data: list, video_data: list, audio_data: list
+) -> dict:
+    """vLLM's "string" chat content format, interleaving off.
+
+    The media are collected in order, and the message becomes the placeholders
+    of those not already written in the text, in front, then the text parts,
+    all joined by newlines (vLLM ``_get_full_multimodal_text_prompt``).
+    """
+    texts, placeholders = [], {}
+    for chunk in msg_dict["content"]:
+        if not isinstance(chunk, dict):
+            continue
+        kind = chunk.get("type")
+        if kind in ("text", "input_text"):
+            texts.append(chunk["text"])
+            continue
+        if kind in ("image_url", "input_image"):
+            image_obj = chunk.get("image_url") or {}
+            if isinstance(image_obj, str):
+                image_obj = {"url": image_obj}
+            image_data.append(
+                ImageData(url=image_obj["url"], detail=image_obj.get("detail") or "auto")
+            )
+            modality = "image"
+        elif kind == "video_url":
+            video_data.append(chunk["video_url"]["url"])
+            modality = "video"
+        elif kind == "audio_url":
+            audio_data.append(chunk["audio_url"]["url"])
+            modality = "audio"
+        elif kind == "input_audio":
+            audio = chunk["input_audio"]
+            audio_data.append(
+                f"data:audio/{audio.get('format') or 'wav'};base64,{audio['data']}"
+            )
+            modality = "audio"
+        else:
+            continue
+        placeholders.setdefault(modality, []).append(VLLM_STRING_PLACEHOLDERS[modality])
+
+    text = "\n".join(texts)
+    counts: dict = {}
+    for modality_placeholders in placeholders.values():
+        for placeholder in modality_placeholders:
+            counts[placeholder] = counts.get(placeholder, 0) + 1
+    missing = []
+    for placeholder, count in counts.items():
+        missing.extend([placeholder] * max(0, count - text.count(placeholder)))
+
+    new_msg = {k: v for k, v in msg_dict.items() if v is not None}
+    new_msg["content"] = "\n".join(missing + [text]) if counts else text
+    return new_msg

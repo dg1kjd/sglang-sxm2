@@ -33,7 +33,8 @@ from sglang.srt.layers.attention.dsv4.sm70_csa2_boundary import (
     evict_recent,
 )
 from sglang.srt.layers.attention.dsv4.sm70_csa2_session import log_rank0
-from sglang.srt.managers.schedule_batch import FINISH_ABORT, ReqKvInfo
+from sglang.srt.managers.req import ReqKvInfo
+from sglang.srt.managers.req_types import FINISH_ABORT
 from sglang.srt.managers.utils import is_health_check_generate_req
 from sglang.srt.mem_cache.base_prefix_cache import (
     BasePrefixCache,

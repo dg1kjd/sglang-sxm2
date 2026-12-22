@@ -57,7 +57,7 @@ def test_decode_topk_ascending_ties_to_smaller(monkeypatch, ties):
     rows, width = 8, 32768
     logits = _logits(rows, width, ties)
 
-    def mock_mqa_decode(*args, min_scored_len, group_queries=False):
+    def mock_mqa_decode(*args, min_scored_len, **kwargs):
         assert min_scored_len == BLOCK_TOPK
         return logits
 
@@ -66,7 +66,7 @@ def test_decode_topk_ascending_ties_to_smaller(monkeypatch, ties):
     expected = _reference(logits, torch.zeros_like(lengths), lengths, BLOCK_TOPK)
     for _ in range(5):
         actual = QSAIndexer.select_decode_tokens(
-            SimpleNamespace(block_topk=BLOCK_TOPK),
+            SimpleNamespace(block_topk=BLOCK_TOPK, index_n_heads=1),
             q=logits,
             compressed_cache=logits,
             compressed_page_table=lengths,

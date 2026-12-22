@@ -113,10 +113,17 @@ inline void mxfp4_gemv_range(const uint32_t* __restrict__ qw,
   (void)kTiles;
 }
 
-inline void silu_mul(const float* __restrict__ gate_up, float* __restrict__ act) {
+// Same clamp as swiglu_limit_func and the GPU decode: gate <= L, up in [-L, L],
+// skipped when L <= 0.
+inline void silu_mul(const float* __restrict__ gate_up, float* __restrict__ act, float limit) {
+  const bool clamp = limit > 0.f;
   for (int32_t i = 0; i < kIntermediate; ++i) {
-    const float g = gate_up[i];
-    const float u = gate_up[kIntermediate + i];
+    float g = gate_up[i];
+    float u = gate_up[kIntermediate + i];
+    if (clamp) {
+      g = std::fmin(g, limit);
+      u = std::fmax(std::fmin(u, limit), -limit);
+    }
     act[i] = g / (1.f + std::exp(-g)) * u;
   }
 }
@@ -145,6 +152,7 @@ struct HostGemvState {
   std::atomic<uint32_t> job{0};
   SenseBarrier bar;
   int nthreads = 1;
+  float swiglu_limit = 0.f;  // set before the workers start
   uint32_t last_seq = 0;
   alignas(64) float x_f[kMaxTok][kHidden];
   alignas(64) float w13_acc[kGateUp];
@@ -198,7 +206,7 @@ inline void run_one_hit(int tid, int nthreads, int32_t host_row, const float* x)
   }
   st.bar.wait();
   if (tid == 0 && ok) {
-    silu_mul(st.w13_acc, st.act);
+    silu_mul(st.w13_acc, st.act, st.swiglu_limit);
   }
   st.bar.wait();
   tile_bounds(kHidden, tid, nthreads, &n0, &n1);
@@ -298,6 +306,7 @@ void dsv41_mxfp4_moe_expert_serial(const uint16_t* x,
                                    const uint32_t* w2,
                                    const uint8_t* s2,
                                    float weight,
+                                   float swiglu_limit,
                                    uint16_t* y) {
   alignas(64) float xf[kHidden];
   alignas(64) float acc13[kGateUp];
@@ -308,7 +317,7 @@ void dsv41_mxfp4_moe_expert_serial(const uint16_t* x,
   }
   std::memset(acc13, 0, sizeof(acc13));
   mxfp4_gemv_range<kGateUp, kHidden>(w13, s13, xf, acc13, 0, kGateUp);
-  silu_mul(acc13, act);
+  silu_mul(acc13, act, swiglu_limit);
   std::memset(acc2, 0, sizeof(acc2));
   mxfp4_gemv_range<kHidden, kIntermediate>(w2, s2, act, acc2, 0, kHidden);
   for (int32_t i = 0; i < kHidden; ++i) {
@@ -316,7 +325,7 @@ void dsv41_mxfp4_moe_expert_serial(const uint16_t* x,
   }
 }
 
-void dsv41_host_workers_start(int nthreads) {
+void dsv41_host_workers_start(int nthreads, float swiglu_limit) {
   auto& st = gemv_state();
   if (!st.threads.empty()) {
     return;
@@ -329,6 +338,7 @@ void dsv41_host_workers_start(int nthreads) {
     n = kMaxHostThreads;
   }
   st.nthreads = n;
+  st.swiglu_limit = swiglu_limit;
   st.bar.n = n;
   st.stop.store(false, std::memory_order_relaxed);
   st.job.store(0, std::memory_order_relaxed);

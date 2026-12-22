@@ -1,0 +1,1899 @@
+diff --git a/sglang_omni/kernels/bias_snake_beta.py b/sglang_omni/kernels/bias_snake_beta.py
+index 85e19c4..879ff7e 100644
+--- a/sglang_omni/kernels/bias_snake_beta.py
++++ b/sglang_omni/kernels/bias_snake_beta.py
+@@ -14,6 +14,8 @@ import triton
+ import triton.language as tl
+ from triton.language.extra import libdevice
+ 
++from sglang_omni.utils.triton_compat import reflect_ftz_off
++
+ VECTOR_BYTES = 16
+ VECTORS_PER_PROGRAM = 256
+ 
+@@ -163,5 +165,5 @@ def fused_bias_snake_beta(
+         VECTOR_ELEMENTS=vector_elements,
+         num_warps=VECTORS_PER_PROGRAM // 32,
+         enable_fp_fusion=False,
+-        enable_reflect_ftz=False,
++        **reflect_ftz_off(),
+     )
+diff --git a/sglang_omni/model_runner/base.py b/sglang_omni/model_runner/base.py
+index b595856..de40506 100644
+--- a/sglang_omni/model_runner/base.py
++++ b/sglang_omni/model_runner/base.py
+@@ -357,7 +357,8 @@ class ModelRunner(Generic[RequestDataInput]):
+     def restore_output_penalty_history(schedule_batch: ScheduleBatch) -> None:
+         """Re-seed retained output history into the prepared penalizers."""
+         sampling_info = schedule_batch.sampling_info
+-        if sampling_info.penalizer_orchestrator is None:
++        # sglang-V100 fork: penalties live in a per-slot pool, not an orchestrator.
++        if getattr(sampling_info, "penalizer_orchestrator", None) is None:
+             return
+         else:
+             pass
+diff --git a/sglang_omni/model_runner/sglang_model_runner.py b/sglang_omni/model_runner/sglang_model_runner.py
+index ab6f7e5..81d6016 100644
+--- a/sglang_omni/model_runner/sglang_model_runner.py
++++ b/sglang_omni/model_runner/sglang_model_runner.py
+@@ -847,6 +847,13 @@ class SGLModelRunner(ModelRunner):
+                     raise
+                 else:
+                     logger.warning(f"sglang-omni: skipping model {arch} ({exc})")
++            except Exception as exc:  # noqa: BLE001
++                # sglang-V100 fork (torch 2.9): some models fail at import time on
++                # options this torch does not have; only the served one matters.
++                logger.warning(
++                    f"sglang-omni: skipping model {arch} on this stack "
++                    f"({type(exc).__name__}: {str(exc)[:200]})"
++                )
+ 
+         try:
+             from sglang_omni.models.ming_omni.registration import (
+diff --git a/sglang_omni/models/qwen3_omni/components/talker.py b/sglang_omni/models/qwen3_omni/components/talker.py
+index 3dec015..08c1d76 100644
+--- a/sglang_omni/models/qwen3_omni/components/talker.py
++++ b/sglang_omni/models/qwen3_omni/components/talker.py
+@@ -1478,7 +1478,12 @@ class Qwen3OmniTalker(nn.Module):
+             need_min_p_sampling=False,
+             vocab_size=self.config.text_config.vocab_size,
+             grammars=[],
+-            penalizer_orchestrator=None,
++            # sglang-V100 fork: penalties ride on step_penalties, no orchestrator field.
++            **(
++                {"penalizer_orchestrator": None}
++                if "penalizer_orchestrator" in SamplingBatchInfo.__dataclass_fields__
++                else {}
++            ),
+             has_custom_logit_processor=False,
+             custom_params=None,
+             custom_logit_processor=None,
+diff --git a/sglang_omni/models/qwen3_tts/engine_builder.py b/sglang_omni/models/qwen3_tts/engine_builder.py
+index 88fb1ab..791b2d3 100644
+--- a/sglang_omni/models/qwen3_tts/engine_builder.py
++++ b/sglang_omni/models/qwen3_tts/engine_builder.py
+@@ -36,6 +36,7 @@ from sglang_omni.models.qwen3_tts.reference_encoder_cuda_graph import (
+     DEFAULT_QWEN3_TTS_REFERENCE_ENCODER_BUCKET_FRAMES,
+ )
+ from sglang_omni.models.qwen3_tts.request_builders import Qwen3TTSSGLangRequestData
++from sglang_omni.models.qwen3_tts.sophon_stream import lead_mask_frames, silence_eos_frames
+ from sglang_omni.platforms import current_platform
+ from sglang_omni.proto.request import StagePayload
+ from sglang_omni.scheduling.engine_factory import (
+@@ -395,6 +396,19 @@ class Qwen3TtsEngineBuilder(TtsEngineBuilder[Qwen3TTSSGLangRequestData]):
+                 f"for the first {self.leading_silence_mask_frames} frames of "
+                 f"x-vector-only clones: {self.silence_codec_ids.tolist()}"
+             )
++        elif silence_eos_frames() > 0:
++            # note (sophon): a mailbox-streamed synthesis ends on trailing silence and may start without leading silence, both found with the same codec probe.
++            if current_platform.is_cuda():
++                torch.cuda.current_blas_handle()
++            else:
++                pass
++            self.leading_silence_mask_frames = lead_mask_frames()
++            self.silence_codec_ids = derive_silence_codec_ids(speech_tokenizer, device)
++            logger.info(
++                f"Qwen3-TTS streamed syntheses: no silence ids in their first {self.leading_silence_mask_frames} frames, "
++                f"end after {silence_eos_frames()} quiet frames; {self.silence_codec_ids.numel()} silence codec ids: "
++                f"{self.silence_codec_ids.tolist()}"
++            )
+         else:
+             self.leading_silence_mask_frames = 0
+             self.silence_codec_ids = torch.empty(0, dtype=torch.long, device=device)
+diff --git a/sglang_omni/models/qwen3_tts/model_runner.py b/sglang_omni/models/qwen3_tts/model_runner.py
+index 97bff27..a194085 100644
+--- a/sglang_omni/models/qwen3_tts/model_runner.py
++++ b/sglang_omni/models/qwen3_tts/model_runner.py
+@@ -3,6 +3,7 @@
+ 
+ from __future__ import annotations
+ 
++import logging
+ from types import ModuleType
+ from typing import TYPE_CHECKING, TypedDict
+ 
+@@ -15,6 +16,10 @@ from sglang_omni.model_runner.prefill_inputs import (
+     attach_omni_prefill_inputs,
+ )
+ from sglang_omni.models.qwen3_omni.talker_model_runner import QwenTalkerModelRunner
++from sglang_omni.models.qwen3_tts.sophon_stream import (
++    SophonStreamFeeder,
++    build_feeder,
++)
+ from sglang_omni.scheduling.types import (
+     RequestOutput,
+     SchedulerOutput,
+@@ -22,6 +27,8 @@ from sglang_omni.scheduling.types import (
+ )
+ from sglang_omni.utils.device import has_device_streams
+ 
++logger = logging.getLogger(__name__)
++
+ if TYPE_CHECKING:
+     from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+     from sglang.srt.managers.schedule_batch import ScheduleBatch
+@@ -69,6 +76,7 @@ class Qwen3TTSModelRunner(ModelRunner):
+         self.row_ids_cache: torch.Tensor | None = None
+         self.leading_silence_mask_frames = leading_silence_mask_frames
+         self.silence_codec_ids = silence_codec_ids
++        self.sophon_feeder: SophonStreamFeeder | None = None
+         self.codes_event_module = (
+             torch.get_device_module(self.device)
+             if has_device_streams(self.device)
+@@ -107,6 +115,26 @@ class Qwen3TTSModelRunner(ModelRunner):
+         del is_lookahead
+         del schedule_batch
+         self.model.prepare_decode_buffers(requests)
++        # note (sophon): getattr because other request data types share this runner path in tests.
++        streamed = [
++            scheduled_request.data
++            for scheduled_request in requests
++            if getattr(scheduled_request.data, "sophon_key", None) is not None
++        ]
++        if streamed:
++            if self.sophon_feeder is None:
++                self.sophon_feeder = build_feeder(
++                    self.model, self.tp_worker.server_args.model_path
++                )
++            else:
++                pass
++            self.sophon_feeder.before_decode(
++                streamed,
++                int(self.model.root_config.tts_eos_token_id),
++                self.silence_codec_ids,
++            )
++        else:
++            pass
+         self.write_feedback_buffers(forward_batch, requests)
+ 
+     def post_prefill(
+@@ -188,6 +216,16 @@ class Qwen3TTSModelRunner(ModelRunner):
+             else:
+                 pass
+ 
++        SophonStreamFeeder.shape_logits(
++            active_logits,
++            [
++                (row_index, scheduled_request.data)
++                for row_index, scheduled_request in enumerate(requests)
++                if getattr(scheduled_request.data, "sophon_key", None) is not None
++            ],
++            codec_eos,
++        )
++
+         # note (luojiaxuan): a cold-start clone that samples a silence id first
+         # tends to stay silent for several frames, so silence ids are excluded
+         # from its opening frames.
+@@ -294,6 +332,16 @@ class Qwen3TTSModelRunner(ModelRunner):
+                 pass
+             sched_req.data.speech_output_tokens += 1
+             if int(req_output.data) == eos_id:
++                data = sched_req.data
++                if getattr(data, "sophon_key", None) is not None:
++                    # note (sophon): why a streamed reply ended (the model's own EOS, trailing silence, overrun), to trace a cut reply.
++                    logger.info(
++                        "Sophon synthesis %s ended (%s): %d frames, %d text chars, speech floor %d, overrun limit %d",
++                        data.sophon_key, data.sophon_end or "model", len(data.output_codes), data.sophon_fed,
++                        data.sophon_speech_frames, data.sophon_limit + data.sophon_pads,
++                    )
++                else:
++                    pass
+                 continue
+             else:
+                 pass
+diff --git a/sglang_omni/models/qwen3_tts/payload_types.py b/sglang_omni/models/qwen3_tts/payload_types.py
+index 08b62ba..54f7466 100644
+--- a/sglang_omni/models/qwen3_tts/payload_types.py
++++ b/sglang_omni/models/qwen3_tts/payload_types.py
+@@ -38,6 +38,8 @@ class Qwen3TTSState(DeclarativeStateBase):
+     suppress_bootstrap_silence: bool = wire(False, codec="bool")
+     generation_kwargs: Mapping[str, object] = wire(default_factory=dict, codec="dict")
+     seed: int | None = None
++    sophon_key: str | None = None
++    sophon_raw_len: int = 0
+     audio_codes: torch.Tensor | list[list[int]] | None = wire(None, codec="tensor_list")
+     finish_reason: str | None = None
+     ref_code_len: int = wire(0, emit="truthy", codec="int")
+diff --git a/sglang_omni/models/qwen3_tts/prompt_frontend.py b/sglang_omni/models/qwen3_tts/prompt_frontend.py
+index 3435361..0cd50d1 100644
+--- a/sglang_omni/models/qwen3_tts/prompt_frontend.py
++++ b/sglang_omni/models/qwen3_tts/prompt_frontend.py
+@@ -24,6 +24,7 @@ from sglang_omni.models.qwen3_tts.sglang_model import (
+     Qwen3TTSPromptBuilderMixin,
+     load_codec_table,
+ )
++from sglang_omni.models.qwen3_tts.sophon_stream import wants_speaker_encoder
+ from sglang_omni.models.qwen3_tts.speaker_encoder_cuda_graph import (
+     Qwen3TTSSpeakerEncoderCudaGraphRunner,
+ )
+@@ -105,7 +106,7 @@ class Qwen3TTSPromptFrontend(Qwen3TTSPromptBuilderMixin, nn.Module):
+         self.codec_table_params_mapping = Qwen3TTSCodecTables.make_params_mapping(
+             config.num_code_groups - 1
+         )
+-        if self.tts_model_type == "base":
++        if wants_speaker_encoder(self.tts_model_type):
+             apply_qwen_tts_transformers_compatibility_patches()
+             from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSSpeakerEncoder
+ 
+diff --git a/sglang_omni/models/qwen3_tts/request_builders.py b/sglang_omni/models/qwen3_tts/request_builders.py
+index 8853d0c..0d23a9c 100644
+--- a/sglang_omni/models/qwen3_tts/request_builders.py
++++ b/sglang_omni/models/qwen3_tts/request_builders.py
+@@ -27,6 +27,8 @@ from sglang_omni.models.qwen3_tts.reference_encoder_cuda_graph import (
+     exact_length_encode,
+ )
+ from sglang_omni.models.qwen3_tts.sglang_model import Qwen3TTSPromptConstants
++from sglang_omni.models.qwen3_tts import speak_de
++from sglang_omni.models.qwen3_tts.sophon_stream import clone_voice_prompt, split_marker
+ from sglang_omni.platforms import current_platform
+ from sglang_omni.preprocessing.cache_key import PromptRowCacheKeys
+ from sglang_omni.preprocessing.cache_key import hash_bytes as _hash_bytes
+@@ -176,6 +178,16 @@ class Qwen3TTSSGLangRequestData(SGLangARRequestData):
+     subtalker_sampling_seed: int = field(default_factory=new_qwen3_tts_sampling_seed)
+     engine_start_s: float = 0.0
+     decode_prep_epoch: int | None = None
++    sophon_key: str | None = None
++    sophon_fed: int = 0
++    sophon_eos: bool = False
++    sophon_steps: int = 0
++    sophon_pads: int = 0
++    sophon_limit: int = 0
++    sophon_force_eos: bool = False
++    sophon_de: bool = False
++    sophon_speech_frames: int = 0
++    sophon_end: str = ""
+ 
+ 
+ @dataclass
+@@ -416,6 +428,7 @@ def build_qwen3_tts_state(
+         pass
+ 
+     text, references = normalize_qwen3_tts_inputs(inputs)
++    sophon_key, text = split_marker(text)
+     speaker_embedding = references[0].get("speaker_embedding") if references else None
+     has_reference = has_voice_clone_reference(references, tts_params)
+     task_type_raw = tts_params.get("task_type") or params.get("task_type")
+@@ -426,6 +439,12 @@ def build_qwen3_tts_state(
+         has_reference=has_reference or speaker_embedding is not None,
+     )
+     language = normalize_language(tts_params.get("language") or params.get("language"))
++    # note (sophon): a mailbox cursor counts characters of the written text, so its length is kept before the spoken form replaces it.
++    sophon_raw_len = len(text)
++    if speak_de.wants(language):
++        text = speak_de.normalize(text)
++    else:
++        pass
+     instructions = resolve_optional_text(
+         tts_params.get("instructions")
+         or tts_params.get("instruct")
+@@ -512,6 +531,11 @@ def build_qwen3_tts_state(
+         non_streaming_mode = True
+     else:
+         raise AssertionError(f"unhandled Qwen3-TTS task type: {task_type}")
++    if sophon_key is not None:
++        # note (sophon): mailbox text arrives while the audio is generated, so the text is interleaved with the codec frames.
++        non_streaming_mode = False
++    else:
++        pass
+ 
+     seed = tts_params["seed"] if "seed" in tts_params else params.get("seed")
+     normalized_seed = normalize_qwen3_tts_seed(seed) if seed is not None else None
+@@ -555,6 +579,8 @@ def build_qwen3_tts_state(
+         suppress_bootstrap_silence=suppress_bootstrap_silence,
+         generation_kwargs=generation_kwargs,
+         seed=normalized_seed,
++        sophon_key=sophon_key,
++        sophon_raw_len=sophon_raw_len,
+     )
+ 
+ 
+@@ -1596,7 +1622,25 @@ def prepare_qwen3_tts_custom_voice_request(
+     # in its wrapper. Preserve this path's existing prompt passthrough for both
+     # sizes; accepting an instruction does not guarantee 0.6B style control.
+     instruct_id = build_instruct_id(wrapper, state.instructions)
++    # note (sophon): a streamed synthesis may name a cloned voice; its x-vector takes the speaker row.
++    clone_prompt = clone_voice_prompt(
++        state.sophon_key,
++        model,
++        int(prompt_constants.codec_pad_bos_embed.shape[-1]),
++    )
+     with torch.no_grad():
++        if clone_prompt is not None:
++            return model.build_voice_clone_inputs(
++                input_id=input_id,
++                ref_id=None,
++                voice_clone_prompt=clone_prompt,
++                language=state.language,
++                non_streaming_mode=state.non_streaming_mode,
++                prompt_constants=prompt_constants,
++                instruct_id=instruct_id,
++            )
++        else:
++            pass
+         return model.build_custom_voice_inputs(
+             input_id=input_id,
+             voice=state.voice or QWEN3_TTS_DEFAULT_CUSTOM_VOICE,
+@@ -1997,9 +2041,19 @@ def build_sglang_qwen3_tts_request(
+         mask_leading_silence=state.x_vector_only_mode,
+         engine_start_s=time.perf_counter(),
+     )
+-    data.pending_text_queue = PendingTextTensorQueue.from_tensor(
+-        prepared.trailing_text_hidden
+-    )
++    if state.sophon_key is None:
++        data.pending_text_queue = PendingTextTensorQueue.from_tensor(
++            prepared.trailing_text_hidden
++        )
++    else:
++        # note (sophon): the mailbox text is still open, so its trailing tts_eos row is held back until the writer marks it done.
++        data.pending_text_queue = PendingTextTensorQueue.from_tensor(
++            prepared.trailing_text_hidden[:-1]
++        )
++        data.sophon_key = state.sophon_key
++        data.sophon_fed = state.sophon_raw_len
++        data.sophon_de = speak_de.wants(state.language)
++        data.mask_leading_silence = True
+     data.tts_pad_embed = prepared.tts_pad_embed
+     data.input_embeds_are_projected = True
+     data.stage_payload = payload
+diff --git a/sglang_omni/models/qwen3_tts/sglang_model.py b/sglang_omni/models/qwen3_tts/sglang_model.py
+index b98b895..ecb77f5 100644
+--- a/sglang_omni/models/qwen3_tts/sglang_model.py
++++ b/sglang_omni/models/qwen3_tts/sglang_model.py
+@@ -64,6 +64,7 @@ from sglang_omni.models.qwen3_tts.sampling_kernels import (
+     sample_from_sorted_logprobs_with_seed_small_k,
+     sample_top_k,
+ )
++from sglang_omni.models.qwen3_tts.sophon_stream import wants_speaker_encoder
+ from sglang_omni.models.qwen3_tts.speaker_encoder_cuda_graph import (
+     Qwen3TTSSpeakerEncoderCudaGraphRunner,
+ )
+@@ -1091,7 +1092,7 @@ class Qwen3TTSTalker(Qwen3TTSPromptBuilderMixin, nn.Module):
+             config.num_code_groups - 1
+         )
+ 
+-        if self.tts_model_type == "base":
++        if wants_speaker_encoder(self.tts_model_type):
+             apply_qwen_tts_transformers_compatibility_patches()
+             from qwen_tts.core.models.modeling_qwen3_tts import Qwen3TTSSpeakerEncoder
+ 
+diff --git a/sglang_omni/models/qwen3_tts/sophon_stream.py b/sglang_omni/models/qwen3_tts/sophon_stream.py
+new file mode 100644
+index 0000000..51beb15
+--- /dev/null
++++ b/sglang_omni/models/qwen3_tts/sophon_stream.py
+@@ -0,0 +1,492 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Streaming text input for Qwen3-TTS requests marked with a mailbox key.
++
++A realtime gateway opens one speech request per reply whose text is ⟦S:key⟧ plus the first words, and keeps writing the cumulative reply text to SOPHON_TTS_MAILBOX/key as JSON {"text", "done", "safe"} by atomic rename. Each decode step appends the newly written text to the request's trailing-text queue, codec EOS is held while the text is open, and tts_eos is fed once it is done.
++"""
++
++from __future__ import annotations
++
++import json
++import logging
++import os
++import re
++import time
++from dataclasses import dataclass
++from typing import TYPE_CHECKING, Callable
++
++import numpy as np
++import torch
++from transformers import AutoTokenizer
++
++from sglang_omni.models.qwen3_tts import speak_de
++
++if TYPE_CHECKING:
++    from sglang_omni.models.qwen3_tts.request_builders import (
++        Qwen3TTSSGLangRequestData,
++    )
++else:
++    pass
++
++MARKER = re.compile(r"^⟦S:([0-9a-zA-Z]{6,40})⟧")
++# Safety net: an EOS-fed request that keeps going far beyond its text (it trails off into
++# silence or babble instead of sampling codec EOS) is cut. Its budget is the text's length
++# in slow speech (text_frames: ~0.9 frames per Latin character at a normal pace, more for
++# CJK characters and digits) times SOPHON_TTS_FRAMES_PER_CHAR [1.6], plus SOPHON_TTS_EOS_SLACK [24]
++# frames, plus the pad frames the request ran on while it waited for text.
++STARVE_POLL_S = 0.002
++CACHE_LIMIT = 512
++# Cloned voices: clone_<id> (a reference recording) or v_<name> (a preset), as the gateway names them.
++VOICE_NAME = re.compile(r"clone_[a-z0-9]{6,40}|v_[a-z0-9_]{2,60}")
++CLONE_MAX_S = 12.0
++CLONE_MIN_S = 1.0
++
++logger = logging.getLogger(__name__)
++
++
++def mailbox_dir() -> str:
++    return os.environ.get("SOPHON_TTS_MAILBOX", "/dev/shm/sophon_tts")
++
++
++def voices_dir() -> str:
++    return os.environ.get("SOPHON_VOICES", "")
++
++
++def wants_speaker_encoder(tts_model_type: str) -> bool:
++    """Base clones from reference audio; a CustomVoice checkpoint needs its speaker encoder only for Sophon's cloned voices."""
++    return tts_model_type == "base" or (
++        tts_model_type == "custom_voice" and bool(voices_dir())
++    )
++
++
++def starve_wait_s() -> float:
++    return float(os.environ.get("SOPHON_TTS_STARVE_WAIT", "1.0"))
++
++
++def frames_per_char() -> float:
++    return float(os.environ.get("SOPHON_TTS_FRAMES_PER_CHAR", "1.6"))
++
++
++def eos_slack_frames() -> int:
++    return int(os.environ.get("SOPHON_TTS_EOS_SLACK", "24"))
++
++
++def text_frames(text: str) -> float:
++    """Length of a text in characters of Latin speech: a CJK character is spoken about as long as 3.5,
++    a digit (read out as a number word: "28" is "achtundzwanzig") as 5."""
++    return sum(3.5 if ord(c) >= 0x2E80 else 5.0 if c.isdigit() else 1.0 for c in text)
++
++
++def silence_eos_frames() -> int:
++    """Quiet frames after which a finished mailbox text's synthesis ends; 0 = off (the Sophon serve script sets 8)."""
++    return int(os.environ.get("SOPHON_TTS_SILENCE_EOS", "0"))
++
++
++def lead_mask_frames() -> int:
++    """Opening frames of a mailbox-streamed synthesis in which silence ids are masked (a cold start that samples silence stays silent)."""
++    return int(os.environ.get("SOPHON_TTS_LEAD_MASK", "2"))
++
++
++def silence_min_share() -> float:
++    """The silence end applies once this share of the text's expected speech time (text_frames at ~0.9 frames each) has passed."""
++    return float(os.environ.get("SOPHON_TTS_SILENCE_MIN", "0.75"))
++
++
++def stale_s() -> float:
++    return float(os.environ.get("SOPHON_TTS_STALE", "20"))
++
++
++def split_marker(text: str) -> tuple[str | None, str]:
++    """(mailbox key, text without the marker); key is None for ordinary text."""
++    match = MARKER.match(text)
++    if match is None:
++        return None, text
++    else:
++        pass
++    return match.group(1), text[match.end() :]
++
++
++def ready_piece(
++    text: str,
++    done: bool,
++    fed: int,
++    safe: int,
++    found: list[tuple[int, int, str]] | None = None,
++) -> tuple[str, int]:
++    """The text after character fed that may be fed now (in spoken form when found holds speak_de replacements), and the new cursor.
++
++    While the text is open: whole words only and never the last two characters (a token may still grow), unless the writer marked them safe.
++    A comma or period inside a token (1,127 / 384.400 / z.B.) is no word end.
++    """
++    if done:
++        cut = len(text)
++    else:
++        cut = len(text) - 2
++        while cut > fed and not (
++            text[cut - 1].isspace()
++            or ord(text[cut - 1]) > 0x2E80
++            or (text[cut - 1] in ",.!?;:" and not text[cut].isalnum())
++        ):
++            cut -= 1
++        if found is not None:
++            cut = speak_de.hold_back(text, fed, cut, found)
++        else:
++            pass
++        cut = max(cut, min(int(safe), len(text)))
++    if cut <= fed:
++        return "", fed
++    elif found is not None:
++        return speak_de.render(text, fed, cut, found), cut
++    else:
++        return text[fed:cut], cut
++
++
++@dataclass(frozen=True, slots=True)
++class MailboxEntry:
++    signature: tuple[int, int]
++    text: str
++    done: bool
++    safe: int
++
++
++class SophonMailbox:
++    """Reads mailbox files, re-parsing only when mtime or size changed."""
++
++    def __init__(self) -> None:
++        self.cache: dict[str, MailboxEntry] = {}
++        self.first_miss_s: dict[str, float] = {}
++
++    def read(self, key: str) -> tuple[str, bool, int]:
++        path = os.path.join(mailbox_dir(), key)
++        cached = self.cache.get(key)
++        try:
++            stat = os.stat(path)
++        except OSError:
++            # Not written yet (or swept): keep what was seen last; a mailbox that never appears counts as complete once stale.
++            if cached is None:
++                first_miss_s = self.first_miss_s.setdefault(key, time.monotonic())
++                if len(self.first_miss_s) > CACHE_LIMIT:
++                    self.first_miss_s = {key: first_miss_s}
++                else:
++                    pass
++                return "", time.monotonic() - first_miss_s > stale_s(), 0
++            else:
++                return cached.text, cached.done, cached.safe
++        signature = (stat.st_mtime_ns, stat.st_size)
++        stale = time.time() - stat.st_mtime > stale_s()
++        if cached is None or cached.signature != signature:
++            try:
++                with open(path, encoding="utf-8") as handle:
++                    payload = json.load(handle)
++            except (OSError, ValueError):
++                if cached is None:
++                    return "", stale, 0
++                else:
++                    return cached.text, cached.done or stale, cached.safe
++            cached = MailboxEntry(
++                signature=signature,
++                text=str(payload.get("text", "")),
++                done=bool(payload.get("done")),
++                safe=int(payload.get("safe") or 0),
++            )
++            self.cache[key] = cached
++            if len(self.cache) > CACHE_LIMIT:
++                for old_key in list(self.cache)[: CACHE_LIMIT // 2]:
++                    self.cache.pop(old_key, None)
++            else:
++                pass
++        else:
++            pass
++        # A mailbox nobody wrote for STALE seconds is complete (the writer is gone).
++        return cached.text, cached.done or stale, cached.safe
++
++
++class SophonStreamFeeder:
++    """Feeds mailbox text into the trailing-text queues of marked requests."""
++
++    def __init__(
++        self,
++        *,
++        tokenize: Callable[[str], list[int]],
++        embed_text_ids: Callable[[list[int]], torch.Tensor],
++    ) -> None:
++        self.tokenize = tokenize
++        self.embed_text_ids = embed_text_ids
++        self.mailbox = SophonMailbox()
++        self.eos_row: torch.Tensor | None = None
++        self.spans_text: str | None = None
++        self.spans_found: list[tuple[int, int, str]] = []
++
++    def tts_eos_row(self, eos_token_id: int) -> torch.Tensor:
++        if self.eos_row is None:
++            self.eos_row = self.embed_text_ids([int(eos_token_id)])
++        else:
++            pass
++        return self.eos_row
++
++    def take(self, data: Qwen3TTSSGLangRequestData) -> tuple[str, int, bool]:
++        text, done, safe = self.mailbox.read(data.sophon_key)
++        found = self.spoken_spans(text) if data.sophon_de else None
++        piece, cut = ready_piece(text, done, data.sophon_fed, safe, found)
++        return piece, cut, done
++
++    def spoken_spans(self, text: str) -> list[tuple[int, int, str]]:
++        if self.spans_text != text:
++            self.spans_text, self.spans_found = text, speak_de.spans(text)
++        else:
++            pass
++        return self.spans_found
++
++    def feed(
++        self, data: Qwen3TTSSGLangRequestData, piece: str, cut: int, done: bool,
++        eos_token_id: int,
++    ) -> None:
++        if piece:
++            ids = self.tokenize(piece)
++            if ids:
++                data.pending_text_queue.append_rows(self.embed_text_ids(ids))
++            else:
++                pass
++            data.sophon_fed = cut
++        else:
++            pass
++        if done and not data.sophon_eos:
++            data.pending_text_queue.append_rows(self.tts_eos_row(eos_token_id))
++            data.sophon_eos = True
++        else:
++            pass
++
++    def before_decode(
++        self,
++        datas: list[Qwen3TTSSGLangRequestData],
++        eos_token_id: int,
++        silence_ids: torch.Tensor | None = None,
++    ) -> None:
++        """Run once per decode step on the marked requests, before the step pops its text rows."""
++        starved: list[Qwen3TTSSGLangRequestData] = []
++        quiet_check: list[Qwen3TTSSGLangRequestData] = []
++        quiet_frames = silence_eos_frames()
++        for data in datas:
++            data.sophon_steps += 1
++            if data.sophon_eos:
++                if not data.sophon_limit:
++                    text = self.mailbox.read(data.sophon_key)[0][: data.sophon_fed]
++                    weight = max(text_frames(text), data.sophon_fed, 1)
++                    data.sophon_limit = int(frames_per_char() * weight) + eos_slack_frames()
++                    data.sophon_speech_frames = int(0.9 * silence_min_share() * weight) + data.sophon_pads
++                else:
++                    pass
++                if not data.sophon_force_eos and data.sophon_steps > data.sophon_limit + data.sophon_pads:
++                    data.sophon_force_eos, data.sophon_end = True, "overrun"
++                else:
++                    pass
++                if (
++                    not data.sophon_force_eos
++                    and quiet_frames > 0
++                    and silence_ids is not None
++                    and silence_ids.numel() > 0
++                    and not data.pending_text_queue
++                    and len(data.output_codes) >= quiet_frames
++                    and data.sophon_steps >= data.sophon_speech_frames
++                    and data.sophon_steps % 2 == 0
++                ):
++                    quiet_check.append(data)
++                else:
++                    pass
++                continue
++            else:
++                pass
++            piece, cut, done = self.take(data)
++            if not piece and not done and not data.pending_text_queue:
++                # The talker runs many times faster than real time and has used up
++                # the text written so far; padding would be an audible pause, so
++                # wait briefly for the writer (a real pause still gets through).
++                starved.append(data)
++                continue
++            else:
++                pass
++            self.feed(data, piece, cut, done, eos_token_id)
++        if quiet_check:
++            self.end_on_silence(quiet_check, silence_ids, quiet_frames)
++        else:
++            pass
++        if not starved:
++            return
++        else:
++            pass
++        deadline = time.monotonic() + starve_wait_s()
++        while starved:
++            still: list[Qwen3TTSSGLangRequestData] = []
++            for data in starved:
++                piece, cut, done = self.take(data)
++                if piece or done:
++                    self.feed(data, piece, cut, done, eos_token_id)
++                else:
++                    still.append(data)
++            starved = still
++            if not starved:
++                break
++            elif time.monotonic() >= deadline:
++                for data in starved:
++                    data.sophon_pads += 1
++                break
++            else:
++                pass
++            time.sleep(STARVE_POLL_S)
++
++    @staticmethod
++    def end_on_silence(
++        datas: list[Qwen3TTSSGLangRequestData], silence_ids: torch.Tensor, frames: int
++    ) -> None:
++        """A finished text whose speech has gone quiet for frames steps ends there instead of trailing into silence or babble.
++
++        A frame is quiet if its codebook-0 id is a probed silence id or the window's most frequent id (a voice's own room tone,
++        e.g. a cloned voice's, is one id repeated); all but one frame of the window must be quiet."""
++        # note (sophon): one host sync for all rows, only for requests whose text is fully read and whose expected speech time has passed.
++        last = torch.stack(
++            [torch.stack([code[0] for code in data.output_codes[-frames:]]) for data in datas]
++        )
++        top = torch.mode(last, dim=1).values.unsqueeze(1)
++        quiet = ((torch.isin(last, silence_ids) | (last == top)).sum(dim=1) >= frames - 1).tolist()
++        for row, (data, is_quiet) in enumerate(zip(datas, quiet)):
++            if is_quiet:
++                data.sophon_force_eos = True
++                data.sophon_end = "silence " + ",".join(str(v) for v in last[row].tolist())
++            else:
++                pass
++
++    @staticmethod
++    def shape_logits(
++        logits: torch.Tensor,
++        streamed_rows: list[tuple[int, Qwen3TTSSGLangRequestData]],
++        codec_eos: int,
++    ) -> None:
++        """Hold codec EOS until the text is done and fully read; force it on a request that overran its text by far."""
++        for row_index, data in streamed_rows:
++            if data.sophon_force_eos:
++                logits[row_index].fill_(float("-inf"))
++                logits[row_index, codec_eos : codec_eos + 1] = 0.0
++            elif not data.sophon_eos or data.pending_text_queue:
++                # note (sophon): an EOS sampled before the model has read the rest of the text cuts the reply short.
++                logits[row_index, codec_eos : codec_eos + 1] = float("-inf")
++            else:
++                pass
++
++
++class SophonVoices:
++    """x-vectors of cloned voices, cached by path and mtime: SOPHON_VOICES/<name>.pt, or a reference
++    recording <name>.wav / .flac (its first 12 s) through the checkpoint's speaker encoder."""
++
++    def __init__(self) -> None:
++        self.cache: dict[str, tuple[float, torch.Tensor]] = {}
++
++    @staticmethod
++    def requested(key: str) -> str | None:
++        """The voice the gateway asked for in <key>.voice, or None."""
++        try:
++            with open(os.path.join(mailbox_dir(), key + ".voice"), encoding="utf-8") as handle:
++                name = handle.read().strip().lower()
++        except OSError:
++            return None
++        return name if VOICE_NAME.fullmatch(name) else None
++
++    def x_vector(
++        self,
++        name: str,
++        embed: Callable[[np.ndarray, int], torch.Tensor],
++        sample_rate: int,
++    ) -> torch.Tensor | None:
++        root = voices_dir()
++        if not root or not VOICE_NAME.fullmatch(name):
++            return None
++        else:
++            pass
++        for ext in (".pt", ".wav", ".flac"):
++            path = os.path.join(root, name + ext)
++            try:
++                mtime = os.path.getmtime(path)
++            except OSError:
++                continue
++            hit = self.cache.get(path)
++            if hit is not None and hit[0] == mtime:
++                return hit[1]
++            else:
++                pass
++            if ext == ".pt":
++                vector = torch.load(path, map_location="cpu", weights_only=True)
++            else:
++                import soundfile
++
++                wav, sr = soundfile.read(path, dtype="float32", always_2d=True)
++                wav = wav.mean(axis=1)[: int(sr * CLONE_MAX_S)]
++                if len(wav) < int(sr * CLONE_MIN_S):
++                    logger.warning("Sophon voice %s: reference shorter than %.0f s", path, CLONE_MIN_S)
++                    return None
++                else:
++                    pass
++                if sr != sample_rate:
++                    import librosa
++
++                    wav = librosa.resample(wav, orig_sr=sr, target_sr=sample_rate)
++                else:
++                    pass
++                vector = embed(np.ascontiguousarray(wav, dtype=np.float32), sample_rate)
++            vector = vector.detach().reshape(-1).float().cpu()
++            if len(self.cache) >= CACHE_LIMIT:
++                self.cache.clear()
++            else:
++                pass
++            self.cache[path] = (mtime, vector)
++            logger.info("Sophon voice %s from %s, x-vector %d", name, path, vector.numel())
++            return vector
++        return None
++
++
++VOICES = SophonVoices()
++
++
++def clone_voice_prompt(
++    key: str | None, model: torch.nn.Module, hidden_size: int
++) -> dict[str, list] | None:
++    """The x-vector voice prompt of the cloned voice the gateway asked for, or None (the
++    built-in voice). A missing or broken voice falls back to the built-in one."""
++    if key is None or not voices_dir():
++        return None
++    else:
++        pass
++    name = VOICES.requested(key)
++    if name is None:
++        return None
++    else:
++        pass
++    try:
++        vector = VOICES.x_vector(
++            name, model.extract_speaker_embedding, int(model.speaker_encoder_sample_rate)
++        )
++    except Exception:
++        logger.exception("Sophon voice %s failed; using the built-in voice", name)
++        return None
++    if vector is None or vector.numel() != hidden_size or not bool(torch.isfinite(vector).all()):
++        logger.warning("Sophon voice %s unavailable or not a %d x-vector; using the built-in voice", name, hidden_size)
++        return None
++    else:
++        pass
++    return {"ref_spk_embedding": [vector], "ref_code": [None], "icl_mode": [False]}
++
++
++def build_feeder(model: torch.nn.Module, model_path: str) -> SophonStreamFeeder:
++    """Feeder bound to the talker's text embedding, projection and tokenizer."""
++    tokenizer = AutoTokenizer.from_pretrained(model_path)
++
++    def tokenize(piece: str) -> list[int]:
++        return list(tokenizer(piece, add_special_tokens=False).input_ids)
++
++    def embed_text_ids(ids: list[int]) -> torch.Tensor:
++        text_embeddings = model.get_text_embeddings()
++        id_tensor = torch.tensor(
++            [ids], dtype=torch.long, device=text_embeddings.weight.device
++        )
++        with torch.no_grad():
++            rows = model.text_projection(text_embeddings(id_tensor))
++        return rows.reshape(len(ids), -1).detach()
++
++    return SophonStreamFeeder(tokenize=tokenize, embed_text_ids=embed_text_ids)
+diff --git a/sglang_omni/models/qwen3_tts/speak_de.py b/sglang_omni/models/qwen3_tts/speak_de.py
+new file mode 100644
+index 0000000..3aecc29
+--- /dev/null
++++ b/sglang_omni/models/qwen3_tts/speak_de.py
+@@ -0,0 +1,305 @@
++# SPDX-License-Identifier: Apache-2.0
++"""German spoken forms for Qwen3-TTS text (numbers, symbols, units, abbreviations).
++
++Qwen3-TTS reads plain words and small numbers well, but garbles or drops some written forms in German:
++"384.400" ("dreihundertvierundachtzig null vierhundert"), "1,127" ("eins Komma einzwei..."), "1880" ("achtzehn Uhr achtzig"),
++"12.12.2026", "1–2" (the "bis" is lost), "1/2", "−5 °C" (the minus is lost), "75 Mrd. $", "400-MW-Projekt", "z. B.", "d. h.", "3 + 4 = 7".
++`spans(text)` finds those forms and their spoken replacements; `render` applies them to a slice, so a streamed text can be
++normalized piece by piece in the coordinates of the original text (the writer's cursor and safe marks stay valid).
++
++A replacement may depend on what comes before it, and on at most the next token (the text up to the next whitespace).
++`hold_back` keeps a streamed text's last complete token from being read while it could still change: tokens with digits and
++single-letter abbreviations ("z." of "z. B.") wait for the next token.
++"""
++
++from __future__ import annotations
++
++import re
++
++_ONES = ["null", "eins", "zwei", "drei", "vier", "fünf", "sechs", "sieben", "acht", "neun", "zehn", "elf", "zwölf",
++         "dreizehn", "vierzehn", "fünfzehn", "sechzehn", "siebzehn", "achtzehn", "neunzehn"]
++_TENS = ["", "", "zwanzig", "dreißig", "vierzig", "fünfzig", "sechzig", "siebzig", "achtzig", "neunzig"]
++_ORD_ADV = ["", "Erstens", "Zweitens", "Drittens", "Viertens", "Fünftens", "Sechstens", "Siebtens", "Achtens", "Neuntens",
++            "Zehntens", "Elftens", "Zwölftens"]
++_MONTHS = ["", "Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November",
++           "Dezember"]
++_BIG = [(10 ** 12, "Billion", "Billionen"), (10 ** 9, "Milliarde", "Milliarden"), (10 ** 6, "Million", "Millionen")]
++
++
++def _below_100(n: int, final: bool) -> str:
++    if n < 20:
++        return ("eins" if final else "ein") if n == 1 else _ONES[n]
++    unit, ten = n % 10, n // 10
++    if unit == 0:
++        return _TENS[ten]
++    return ("ein" if unit == 1 else _ONES[unit]) + "und" + _TENS[ten]
++
++
++def _below_1000(n: int, final: bool) -> str:
++    hundreds, rest = divmod(n, 100)
++    head = ("" if hundreds == 1 else _ONES[hundreds]) + "hundert" if hundreds else ""
++    if rest == 0:
++        return head
++    return head + _below_100(rest, final)
++
++
++def cardinal(n: int) -> str:
++    """German cardinal in words: 384400 -> dreihundertvierundachtzigtausendvierhundert, 2000000 -> zwei Millionen."""
++    if n < 0:
++        return "minus " + cardinal(-n)
++    if n == 0:
++        return "null"
++    parts = []
++    for value, one, many in _BIG:
++        if n >= value:
++            count, n = divmod(n, value)
++            parts.append(("eine " + one) if count == 1 else cardinal(count) + " " + many)
++    if n:
++        thousands, rest = divmod(n, 1000)
++        word = ""
++        if thousands:
++            word = ("" if thousands == 1 else _below_1000(thousands, False)) + "tausend"
++        if rest:
++            # note (sophon): a space after "tausend" keeps the talker from garbling very long compounds.
++            word += (" " if thousands > 1 and rest >= 100 else "") + _below_1000(rest, True)
++        parts.append(word)
++    return " ".join(parts)
++
++
++def year(n: int) -> str:
++    """1880 -> achtzehnhundertachtzig; 2026 -> zweitausendsechsundzwanzig."""
++    if 1100 <= n <= 1999:
++        hundreds, rest = divmod(n, 100)
++        return _ONES[hundreds] + "hundert" + (_below_100(rest, True) if rest else "")
++    return cardinal(n)
++
++
++def ordinal(n: int, ending: str) -> str:
++    """3 -> dritte(n), 8 -> achte(n), 19 -> neunzehnte(n), 21 -> einundzwanzigste(n); ending is "" or "n"."""
++    special = {1: "erste", 3: "dritte", 7: "siebte", 8: "achte"}
++    if n in special:
++        return special[n] + ending
++    return cardinal(n) + ("te" if n < 20 else "ste") + ending
++
++
++def digits(s: str) -> str:
++    return " ".join(_ONES[int(c)] for c in s)
++
++
++_NUM = r"\d{1,3}(?:\.\d{3})+(?:,\d+)?|\d+(?:,\d+)?"
++
++
++def number(tok: str, as_year: bool = False) -> str:
++    """A written German number (1.234,56 / 384.400 / 1,127 / 1880) in words; small plain integers stay digits."""
++    whole, _, frac = tok.partition(",")
++    plain = whole.replace(".", "")
++    n = int(plain)
++    if frac:
++        tail = _below_100(int(frac), True) if len(frac) == 2 and frac[0] != "0" else digits(frac)
++        return cardinal(n) + " Komma " + tail
++    if "." in whole or n >= 10000:
++        return cardinal(n)
++    if n >= 1000:
++        return year(n) if as_year else cardinal(n)
++    return whole
++
++
++def money(tok: str, unit: str) -> str:
++    """4,99 Euro -> vier Euro neunundneunzig (as said in German), 75 Dollar -> 75 Dollar."""
++    whole, _, frac = tok.partition(",")
++    head = number(whole)
++    if not frac or int(frac) == 0:
++        return head + " " + unit
++    cents = int((frac + "0")[:2])
++    return head + " " + unit + " " + _below_100(cents, True)
++
++
++_YEAR_CUE = re.compile(
++    r"(?:^|[.!?(]\s*|\b(?:im|Jahre?s?|Jahr|um|seit|bis|von|vom|ab|anno|Anfang|Mitte|Ende|Sommer|Herbst|Winter|Frühjahr|"
++    r"Frühling|vor|nach|zwischen|und|oder|" + "|".join(_MONTHS[1:]) + r")\s+)$")
++_QTY_CUE = re.compile(r"(?:\b(?:ist|sind|ergibt|ergeben|gleich|also|mal|plus|minus|durch|insgesamt|genau)|[=+×*/-])\s*$")
++_NEXT_WORD = re.compile(r"\s*([^\s]*)")
++_MONTH_SET = set(_MONTHS[1:])
++_UNITS = {
++    "km/h": "Kilometer pro Stunde", "m/s": "Meter pro Sekunde", "km²": "Quadratkilometer", "m²": "Quadratmeter",
++    "m³": "Kubikmeter", "km": "Kilometer", "cm": "Zentimeter", "mm": "Millimeter", "m": "Meter", "kg": "Kilogramm",
++    "mg": "Milligramm", "g": "Gramm", "l": "Liter", "ml": "Milliliter", "kWh": "Kilowattstunden", "kW": "Kilowatt",
++    "MW": "Megawatt", "GW": "Gigawatt", "TW": "Terawatt", "W": "Watt", "Hz": "Hertz", "kHz": "Kilohertz",
++    "MHz": "Megahertz", "GHz": "Gigahertz", "KB": "Kilobyte", "MB": "Megabyte", "GB": "Gigabyte", "TB": "Terabyte",
++    "min": "Minuten", "h": "Stunden", "°C": "Grad Celsius", "°F": "Grad Fahrenheit", "°": "Grad", "%": "Prozent", "€": "Euro", "$": "Dollar",
++    "Mio.": "Millionen", "Mrd.": "Milliarden", "Bio.": "Billionen", "Tsd.": "tausend",
++}
++_UNIT_ONE = {"Millionen": "Million", "Milliarden": "Milliarde", "Billionen": "Billion"}
++_ABBR = {
++    "z. B.": "zum Beispiel", "z.B.": "zum Beispiel", "d. h.": "das heißt", "d.h.": "das heißt", "u. a.": "unter anderem",
++    "u.a.": "unter anderem", "u. U.": "unter Umständen", "u.U.": "unter Umständen", "o. Ä.": "oder Ähnliches",
++    "o.Ä.": "oder Ähnliches", "z. T.": "zum Teil", "z.T.": "zum Teil", "v. a.": "vor allem", "v.a.": "vor allem",
++    "v. Chr.": "vor Christus", "v.Chr.": "vor Christus", "n. Chr.": "nach Christus", "n.Chr.": "nach Christus",
++    "u. s. w.": "und so weiter", "usw.": "und so weiter", "bzw.": "beziehungsweise", "ggf.": "gegebenenfalls",
++    "evtl.": "eventuell", "inkl.": "inklusive", "exkl.": "exklusive", "bspw.": "beispielsweise", "vgl.": "vergleiche",
++    "sog.": "sogenannte", "ca.": "circa", "Nr.": "Nummer", "Jh.": "Jahrhundert", "Jhd.": "Jahrhundert",
++    "Mio.": "Millionen", "Mrd.": "Milliarden", "Bio.": "Billionen", "Tsd.": "tausend", "Std.": "Stunden",
++    "Dr.": "Doktor", "Prof.": "Professor", "etc.": "et cetera", "Tel.": "Telefon", "Str.": "Straße", "zzgl.": "zuzüglich",
++    "max.": "maximal", "mind.": "mindestens", "insb.": "insbesondere", "allg.": "allgemein",
++}
++_FRAC = {(1, 2): "ein halb", (1, 3): "ein Drittel", (2, 3): "zwei Drittel", (1, 4): "ein Viertel", (3, 4): "drei Viertel",
++         (1, 8): "ein Achtel", (1, 10): "ein Zehntel", (1, 100): "ein Hundertstel"}
++_OPS = {"+": "plus", "×": "mal", "·": "mal", "÷": "geteilt durch", "=": "gleich", "−": "minus", "-": "minus",
++        "≈": "ungefähr", "*": "mal"}
++
++_B = r"(?<![\w.,])"  # a token start: not inside a word or a number
++_E = r"(?![\w])"
++_ABBR_RE = re.compile(_B + "(" + "|".join(re.escape(k) for k in sorted(_ABBR, key=len, reverse=True)) + r")(?!\w)")
++_DATE_RE = re.compile(_B + r"(\d{1,2})\.(\d{1,2})\.(\d{4}|\d{2})?(?![\d])")
++_DAY_RE = re.compile(_B + r"(\d{1,2})\.\s(?=(?:" + "|".join(_MONTHS[1:]) + r")\b)")
++_LIST_RE = re.compile(r"(?:^|(?<=[.!?:]\s))(\d{1,2})\.\s+(?=[A-ZÄÖÜ\d])")
++_RANGE_RE = re.compile(_B + "(" + _NUM + r")\s?([–—-])\s?(" + _NUM + r")(?![\w-]|[.,]\d)")
++_FRAC_RE = re.compile(r"(?<![\w/.,])(\d{1,3})/(\d{1,3})(?![\w/]|[.,]\d)")
++_NEG_RE = re.compile(r"(?:(?<=\s)|(?<=^)|(?<=\())[−-](?=\d)")
++_OP_RE = re.compile(r"(?<=\d)\s?([+×·÷=≈*]|\s[−-]\s)\s?(?=[−-]?\d)")
++_CUR_PRE_RE = re.compile(_B + r"([$€])\s?(" + _NUM + r")" + r"(?![\d])")
++_MONEY_RE = re.compile(_B + r"(\d+,\d{1,2})\s?(€|\$|Euro|Dollar|Franken|Pfund)(?!\w)")
++_UNIT_RE = re.compile(r"(?<=\d)([\s-]?)(" + "|".join(re.escape(k) for k in sorted(_UNITS, key=len, reverse=True))
++                      + r")(?=[\s.,;:!?)\-]|$)")
++_UNIT_AFTER_WORD_RE = re.compile(r"(?:\b(?:Millionen|Milliarden|Billionen|Million|Milliarde|Billion)|\b(?:Mio|Mrd|Bio)\.)(\s)([$€])(?!\w)")
++_NUMBER_RE = re.compile(_B + "(" + _NUM + r")(?![\d]|[.,]\d)")
++_TILDE_RE = re.compile(r"(?:(?<=\s)|(?<=^))~(?=\d)")
++_AMP_RE = re.compile(r"(?<=\s)&(?=\s)")
++
++
++def _is_year(text: str, start: int, end: int) -> bool:
++    """A four-digit number 1100-1999 is read as a year after a year cue, or unless a quantity cue comes before it or a noun or unit after it."""
++    before = text[max(0, start - 30):start]
++    if _YEAR_CUE.search(before):
++        return True
++    if _QTY_CUE.search(before):
++        return False
++    nxt = _NEXT_WORD.match(text, end).group(1).strip(".,;:!?)")
++    return not (nxt[:1].isupper() and nxt not in _MONTH_SET) and nxt not in _UNITS and not nxt[:1].isdigit()
++
++
++def _say_number(text: str, start: int, tok: str, end: int | None = None) -> str:
++    end = start + len(tok) if end is None else end
++    return number(tok, as_year=_is_year(text, start, end))
++
++
++def spans(text: str) -> list[tuple[int, int, str]]:
++    """Non-overlapping (start, end, spoken) replacements for text, sorted; earlier rules win overlaps."""
++    taken: list[tuple[int, int, str]] = []
++
++    def add(start: int, end: int, spoken: str) -> None:
++        if any(start < e and s < end for s, e, _ in taken):
++            return
++        taken.append((start, end, spoken))
++
++    for m in _ABBR_RE.finditer(text):
++        word = _ABBR[m.group(1)]
++        if word in _UNIT_ONE and re.search(r"(?<![\d.,])1\s?$", text[:m.start()]):
++            word = "eine " + _UNIT_ONE[word]
++            add(m.start() - len(re.search(r"1\s?$", text[:m.start()]).group()), m.end(), word)
++        else:
++            add(m.start(), m.end(), word)
++    for m in _DATE_RE.finditer(text):
++        day, month, yr = int(m.group(1)), int(m.group(2)), m.group(3)
++        if not (1 <= day <= 31 and 1 <= month <= 12) or (yr is None and not text[m.end():m.end() + 1].isspace()):
++            continue
++        nominative = re.search(r"\b(?:der|ein|dieser|jeder)\s+$", text[max(0, m.start() - 12):m.start()], re.I)
++        spoken = ordinal(day, "" if nominative else "n") + " " + _MONTHS[month]
++        if yr:
++            spoken += " " + year(int(yr) + (2000 if len(yr) == 2 else 0))
++        add(m.start(), m.end(), spoken)
++    for m in _DAY_RE.finditer(text):
++        day = int(m.group(1))
++        if 1 <= day <= 31:
++            nominative = re.search(r"\b(?:der|ein|dieser|jeder)\s+$", text[max(0, m.start() - 12):m.start()], re.I)
++            add(m.start(), m.end(), ordinal(day, "" if nominative else "n") + " ")
++    for m in _LIST_RE.finditer(text):
++        n = int(m.group(1))
++        if 1 <= n < len(_ORD_ADV):
++            add(m.start(), m.end(), _ORD_ADV[n] + ", ")
++    for m in _RANGE_RE.finditer(text):
++        a, dash, b = m.group(1), m.group(2), m.group(3)
++        if dash == "-":
++            try:
++                if float(b.replace(".", "").replace(",", ".")) <= float(a.replace(".", "").replace(",", ".")):
++                    continue
++            except ValueError:
++                continue
++        first_year = _is_year(text, m.start(), m.end())
++        add(m.start(), m.end(), number(a, as_year=first_year) + " bis " + number(b, as_year=first_year))
++    for m in _FRAC_RE.finditer(text):
++        a, b = int(m.group(1)), int(m.group(2))
++        if b == 0:
++            continue
++        add(m.start(), m.end(), _FRAC.get((a, b), f"{a} durch {b}"))
++    for m in _MONEY_RE.finditer(text):
++        add(m.start(), m.end(), money(m.group(1), _UNITS.get(m.group(2), m.group(2))))
++    for m in _CUR_PRE_RE.finditer(text):
++        add(m.start(), m.end(), money(m.group(2), _UNITS[m.group(1)]))
++    for m in _NEG_RE.finditer(text):
++        add(m.start(), m.end(), "minus ")
++    for m in _OP_RE.finditer(text):
++        add(m.start(), m.end(), " " + _OPS[m.group(1).strip()] + " ")
++    for m in _UNIT_RE.finditer(text):
++        sep, unit = m.group(1), m.group(2)
++        word = _UNITS[unit]
++        if word in _UNIT_ONE and re.search(r"(?<![\d.,])1$", text[:m.start()]):
++            word = _UNIT_ONE[word]
++        add(m.start(), m.end(), ("-" if sep == "-" else " ") + word)
++    for m in _UNIT_AFTER_WORD_RE.finditer(text):
++        add(m.start(1), m.end(2), " " + _UNITS[m.group(2)])
++    for m in _TILDE_RE.finditer(text):
++        add(m.start(), m.end(), "etwa ")
++    for m in _AMP_RE.finditer(text):
++        add(m.start(), m.end(), "und")
++    for m in _NUMBER_RE.finditer(text):
++        tok = m.group(1)
++        if text[m.end():m.end() + 1] == ":" and text[m.end() + 1:m.end() + 2].isdigit():
++            continue  # a time of day (14:30) reads well as written
++        spoken = _say_number(text, m.start(), tok, m.end())
++        if spoken != tok:
++            add(m.start(), m.end(), spoken)
++    taken.sort()
++    return taken
++
++
++def render(text: str, start: int, end: int, found: list[tuple[int, int, str]] | None = None) -> str:
++    """text[start:end] with the replacements that lie inside it (a replacement cut by start or end stays as written)."""
++    found = spans(text) if found is None else found
++    out, pos = [], start
++    for s, e, spoken in found:
++        if s < start or e > end:
++            continue
++        out.append(text[pos:s])
++        out.append(spoken)
++        pos = e
++    out.append(text[pos:end])
++    return "".join(out)
++
++
++def normalize(text: str) -> str:
++    return render(text, 0, len(text))
++
++
++def hold_back(text: str, fed: int, cut: int, found: list[tuple[int, int, str]] | None = None) -> int:
++    """A cut for a text that is still being written: not inside a replacement, and not right after a token whose spoken form
++    may still depend on the next one (a number, a single-letter abbreviation). Returns a cut in [fed, cut]."""
++    found = spans(text) if found is None else found
++    for s, e, _ in found:
++        if s < cut < e:
++            cut = s
++    if cut <= fed:
++        return fed
++    head = text[fed:cut].rstrip()
++    token_start = fed + max(head.rfind(" "), head.rfind("\n"), head.rfind("\t")) + 1
++    token = text[token_start:cut].strip()
++    if token and (any(c.isdigit() for c in token) or re.fullmatch(r"[^\W\d_]\.", token) or token in ("$", "€", "−", "-")):
++        cut = token_start
++    for s, e, _ in found:
++        if s < cut < e:
++            cut = s
++    return max(cut, fed)
++
++
++def wants(language: object) -> bool:
++    return str(language or "").strip().lower() in ("german", "de", "deutsch", "de-de")
+diff --git a/sglang_omni/platforms/device_graph.py b/sglang_omni/platforms/device_graph.py
+index d3421b1..f9b817a 100644
+--- a/sglang_omni/platforms/device_graph.py
++++ b/sglang_omni/platforms/device_graph.py
+@@ -13,6 +13,8 @@ from collections.abc import Iterator
+ from contextlib import AbstractContextManager, ExitStack, contextmanager
+ from typing import Literal, Protocol, TypedDict
+ 
++import warnings
++
+ import torch
+ from torch.cuda import _POOL_HANDLE as CudaGraphPoolHandle
+ 
+@@ -89,6 +91,34 @@ class DeviceGraphBackend(Protocol):
+         ...
+ 
+ 
++# Kept for the life of the process: torch frees the generator's graph-safe
++# state whenever no graph is registered with it, and the next capture then
++# allocates it again in whatever grad mode that capture runs.
++_rng_graph_state_primers: dict[int, torch.cuda.CUDAGraph] = {}
++
++
++def prime_cuda_rng_graph_state() -> None:
++    """Make the CUDA generator's graph-safe state a normal tensor (torch 2.9).
++
++    The first capture on a device allocates the default generator's seed and
++    offset tensors, and every later capture fills them in place. Allocated
++    inside inference mode, as the vocoder captures, they are inference tensors,
++    and the next capture outside inference mode (the code predictor's) fails.
++    One empty capture outside inference mode allocates them as normal tensors.
++    """
++    device = torch.cuda.current_device()
++    if device in _rng_graph_state_primers:
++        return
++    with torch.inference_mode(False), warnings.catch_warnings():
++        warnings.filterwarnings("ignore", message="The CUDA Graph is empty")
++        graph = torch.cuda.CUDAGraph()
++        stream = torch.cuda.Stream()
++        with torch.cuda.stream(stream):
++            graph.capture_begin()
++            graph.capture_end()
++    _rng_graph_state_primers[device] = graph
++
++
+ class CudaDeviceGraphBackend:
+     """CUDA, and the backends that present through torch.cuda: HIP and MUSA."""
+ 
+@@ -112,6 +142,7 @@ class CudaDeviceGraphBackend:
+         thread_local_errors: bool = False,
+         reclaim_memory: bool = True,
+     ) -> Iterator[torch.cuda.CUDAGraph]:
++        prime_cuda_rng_graph_state()
+         graph = torch.cuda.CUDAGraph()
+         kwargs: CudaCaptureKwargs = {}
+         if pool is not None:
+diff --git a/sglang_omni/sampling/sampler_compile.py b/sglang_omni/sampling/sampler_compile.py
+index bb11b75..40095e5 100644
+--- a/sglang_omni/sampling/sampler_compile.py
++++ b/sglang_omni/sampling/sampler_compile.py
+@@ -9,7 +9,12 @@ from dataclasses import dataclass
+ 
+ import torch
+ from sglang.srt.layers.sampler import multinomial_with_seed
+-from sglang.srt.sampling.penaltylib.repetition_penalty import apply_scaling_penalties
++try:
++    from sglang.srt.sampling.penaltylib.repetition_penalty import (
++        apply_scaling_penalties,
++    )
++except ImportError:  # sglang-V100 fork: penaltylib became sampling/penalties.py
++    from sglang.srt.sampling.penalties import apply_scaling_penalties
+ from sglang.srt.utils import DynamicGradMode
+ 
+ from sglang_omni.platforms import current_platform
+diff --git a/sglang_omni/scheduling/omni_scheduler.py b/sglang_omni/scheduling/omni_scheduler.py
+index 04a2475..48ac28b 100644
+--- a/sglang_omni/scheduling/omni_scheduler.py
++++ b/sglang_omni/scheduling/omni_scheduler.py
+@@ -75,7 +75,12 @@ from sglang.srt.managers.scheduler_components.request_list import (
+ )
+ from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
+ from sglang.srt.managers.utils import allocate_distinct_stream, make_abort_req
+-from sglang.srt.mem_cache.allocation_sizing import get_decode_reserve
++try:
++    from sglang.srt.mem_cache.allocation_sizing import get_decode_reserve
++except ImportError:  # sglang-V100 fork name
++    from sglang.srt.mem_cache.allocation_sizing import (
++        get_alloc_reserve_per_decode as get_decode_reserve,
++    )
+ from sglang.srt.mem_cache.allocator import BaseTokenToKVPoolAllocator
+ from sglang.srt.mem_cache.allocator.swa import PureSWATokenToKVPoolAllocator
+ from sglang.srt.mem_cache.base_prefix_cache import BasePrefixCache
+@@ -338,6 +343,15 @@ class DecodeBatchState:
+     pending_chunked_abort_request: Req | None = None
+ 
+ 
++def _fork_kwargs(callee: object, **candidates: object) -> dict[str, object]:
++    """The candidates ``callee`` accepts: sglang-V100 fork signatures differ from upstream's."""
++    import inspect
++
++    target = callee.__init__ if isinstance(callee, type) else callee
++    params = inspect.signature(target).parameters
++    return {name: value for name, value in candidates.items() if name in params}
++
++
+ class OmniSchedulerArguments(TypedDict, Generic[RequestDataT], total=False):
+     tp_worker: ModelWorker
+     tree_cache: BasePrefixCache
+@@ -1193,7 +1207,7 @@ class OmniScheduler(Generic[RequestDataT]):
+             pass
+         self.load_inquirer = SchedulerLoadInquirer(
+             disaggregation_mode=self.disaggregation_mode,
+-            server_args=self.server_args,
++            **_fork_kwargs(SchedulerLoadInquirer, server_args=self.server_args),
+             max_total_num_tokens=global_tokens,
+             max_running_requests=self.max_running_requests,
+             pool_stats_observer=self.pool_stats_observer,
+@@ -1237,7 +1251,21 @@ class OmniScheduler(Generic[RequestDataT]):
+             release_detokenize_state=lambda req: None,
+         )
+         self.init_beam_coordinator()
++        # sglang-V100 fork: repetition/frequency/presence penalties and the
++        # per-request sampler params live in per-slot pools of the scheduler.
++        if hasattr(_Upstream, "init_penalty_status_pool"):
++            _Upstream.init_penalty_status_pool(self)
++        else:
++            pass
++        if hasattr(_Upstream, "init_sampler_params_pool"):
++            _Upstream.init_sampler_params_pool(self)
++        else:
++            pass
+         self.request_retirer = RequestRetirer(
++            **_fork_kwargs(
++                RequestRetirer,
++                penalty_status_pool=getattr(self, "penalty_status_pool", None),
++            ),
+             tree_cache=self.tree_cache,
+             beam_coordinator=self.beam_coordinator,
+             hisparse_coordinator=self.hisparse_coordinator,
+diff --git a/sglang_omni/serve/speech_ws.py b/sglang_omni/serve/speech_ws.py
+index 41c8e88..a77196e 100644
+--- a/sglang_omni/serve/speech_ws.py
++++ b/sglang_omni/serve/speech_ws.py
+@@ -51,7 +51,8 @@ MAX_BUFFERED_RECEIVE_BYTES_DURING_GENERATION = (
+ )
+ SENTENCE_BOUNDARIES = frozenset(".!?。！？")
+ CLAUSE_BOUNDARIES = frozenset(".!?。！？,，;；")
+-SUPPORTED_SPLIT_GRANULARITIES = frozenset({"sentence", "clause"})
++# note (sophon): "none" synthesizes the whole buffered text as one request at commit or done.
++SUPPORTED_SPLIT_GRANULARITIES = frozenset({"sentence", "clause", "none"})
+ SESSION_CONFIG_ENVELOPE_KEYS = frozenset({"type", "session"})
+ 
+ 
+@@ -173,7 +174,12 @@ class SpeechWebSocketSession:
+                 await self.handle_input_commit()
+             elif message_type == "input.done":
+                 await self.handle_input_done()
+-                return
++                # split "none" (Sophon streaming text): one WebSocket carries several
++                # whole-text syntheses, each ended by input.done; the client closes it
++                if self.config is None or self.config.split_granularity != "none":
++                    return
++                else:
++                    pass
+             else:
+                 await self.send_error(
+                     bad_request(
+@@ -506,6 +512,10 @@ class SpeechWebSocketSession:
+ 
+     def pop_complete_segments(self) -> list[str]:
+         assert self.config is not None
++        if self.config.split_granularity == "none":
++            return []
++        else:
++            pass
+         boundaries = (
+             CLAUSE_BOUNDARIES
+             if self.config.split_granularity == "clause"
+diff --git a/sglang_omni/utils/snake_beta.py b/sglang_omni/utils/snake_beta.py
+index 09cf68d..3b116bf 100644
+--- a/sglang_omni/utils/snake_beta.py
++++ b/sglang_omni/utils/snake_beta.py
+@@ -43,6 +43,8 @@ import logging
+ import torch
+ from sglang.srt.utils.custom_op import register_custom_op
+ 
++from sglang_omni.utils.triton_compat import reflect_ftz_off
++
+ try:  # keep the module importable when Triton is unavailable
+     import triton
+     import triton.language as tl
+@@ -172,7 +174,7 @@ def launch(
+                 BLOCK=block,
+                 num_warps=4,
+                 enable_fp_fusion=False,
+-                **({"enable_reflect_ftz": False} if x.is_cuda else {}),
++                **(reflect_ftz_off() if x.is_cuda else {}),
+             )
+     else:
+         grid = (
+@@ -192,7 +194,7 @@ def launch(
+                 BLOCK_CHANNELS=CHANNELS_LAST_BLOCK_CHANNELS,
+                 num_warps=4,
+                 enable_fp_fusion=False,
+-                **({"enable_reflect_ftz": False} if x.is_cuda else {}),
++                **(reflect_ftz_off() if x.is_cuda else {}),
+             )
+     return out
+ 
+diff --git a/sglang_omni/utils/triton_compat.py b/sglang_omni/utils/triton_compat.py
+new file mode 100644
+index 0000000..831467e
+--- /dev/null
++++ b/sglang_omni/utils/triton_compat.py
+@@ -0,0 +1,22 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Triton launch options that older Triton releases do not know.
++
++The sglang-V100 fork runs Triton 3.5, whose NVIDIA backend has no
++``enable_reflect_ftz`` option; passing it raises at launch.
++"""
++
++from __future__ import annotations
++
++import dataclasses
++import functools
++
++
++@functools.cache
++def reflect_ftz_off() -> dict[str, bool]:
++    """``{"enable_reflect_ftz": False}`` where the NVIDIA backend takes it, else ``{}``."""
++    try:
++        from triton.backends.nvidia.compiler import CUDAOptions
++    except ImportError:
++        return {}
++    names = {field.name for field in dataclasses.fields(CUDAOptions)}
++    return {"enable_reflect_ftz": False} if "enable_reflect_ftz" in names else {}
+diff --git a/sglang_omni/vendor/flashinfer/norm.py b/sglang_omni/vendor/flashinfer/norm.py
+index 42f27ab..fc340fc 100644
+--- a/sglang_omni/vendor/flashinfer/norm.py
++++ b/sglang_omni/vendor/flashinfer/norm.py
+@@ -24,7 +24,8 @@ KNOWN_CHOICE_INPUTS = frozenset(
+     }
+ )
+ 
+-choose_cuda_norm = flashinfer.norm._use_cuda_norm  # noqa: leading-underscore
++# sglang-V100 fork: flashinfer 0.6 has no per-call choice to pin, so there is nothing to keep.
++choose_cuda_norm = getattr(flashinfer.norm, "_use_cuda_norm", None)
+ cuda_norm_by_device: dict[torch.device, bool] = {}
+ 
+ 
+@@ -39,6 +40,8 @@ def choose_cuda_norm_once(device: torch.device) -> bool:
+ @functools.cache
+ def keep_norm_kernel_choice() -> None:
+     """Make flashinfer.norm choose its kernels once per device, once per process."""
++    if choose_cuda_norm is None:
++        return
+     if frozenset(choose_cuda_norm.__code__.co_names) != KNOWN_CHOICE_INPUTS:
+         raise RuntimeError(
+             "flashinfer.norm chooses its kernels from inputs this wrapper does not "
+diff --git a/tests/unit_test/qwen3_tts/test_sophon_stream.py b/tests/unit_test/qwen3_tts/test_sophon_stream.py
+new file mode 100644
+index 0000000..dcffc7b
+--- /dev/null
++++ b/tests/unit_test/qwen3_tts/test_sophon_stream.py
+@@ -0,0 +1,279 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Mailbox-fed streaming text for Qwen3-TTS requests."""
++
++from __future__ import annotations
++
++import json
++import os
++import types
++
++import numpy as np
++import pytest
++import torch
++
++from sglang_omni.models.qwen3_tts.sophon_stream import (
++    VOICES,
++    SophonStreamFeeder,
++    clone_voice_prompt,
++    ready_piece,
++    split_marker,
++    text_frames,
++    wants_speaker_encoder,
++)
++from sglang_omni.scheduling.pending_text_queue import PendingTextTensorQueue
++
++HIDDEN = 4
++TTS_EOS_ID = 99
++
++
++def test_split_marker_strips_the_key() -> None:
++    assert split_marker("⟦S:abc123def⟧Hello there") == ("abc123def", "Hello there")
++    assert split_marker("Hello ⟦S:abc123def⟧") == (None, "Hello ⟦S:abc123def⟧")
++    assert split_marker("⟦S:ab⟧short key") == (None, "⟦S:ab⟧short key")
++
++
++def test_ready_piece_feeds_whole_words_while_open() -> None:
++    assert ready_piece("Hello there, how are", False, 11, 0) == (", how ", 17)
++    assert ready_piece("Hello there", False, 11, 0) == ("", 11)
++    # The writer marked everything final: no need to wait for the word to end.
++    assert ready_piece("Hello there, how are", False, 11, 20) == (", how are", 20)
++    assert ready_piece("Hello there, how are you", True, 11, 0) == (", how are you", 24)
++    # CJK characters are word boundaries of their own.
++    assert ready_piece("你好世界啊", False, 0, 0) == ("你好世", 3)
++
++
++def write_mailbox(directory: str, key: str, text: str, done: bool, safe: int = 0) -> None:
++    path = os.path.join(directory, key)
++    with open(path + ".tmp", "w", encoding="utf-8") as handle:
++        json.dump({"text": text, "done": done, "safe": safe}, handle)
++    os.replace(path + ".tmp", path)
++    # Each write must look new to the mtime/size cache even within one clock tick.
++    stat = os.stat(path)
++    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + len(text) + int(done)))
++
++
++def make_feeder() -> SophonStreamFeeder:
++    def tokenize(piece: str) -> list[int]:
++        return [len(word) for word in piece.split()]
++
++    def embed_text_ids(ids: list[int]) -> torch.Tensor:
++        return torch.tensor(ids, dtype=torch.float32).unsqueeze(1).expand(-1, HIDDEN).clone()
++
++    return SophonStreamFeeder(tokenize=tokenize, embed_text_ids=embed_text_ids)
++
++
++def make_data(key: str, fed: int, queued_rows: int) -> types.SimpleNamespace:
++    return types.SimpleNamespace(
++        sophon_key=key,
++        sophon_fed=fed,
++        sophon_eos=False,
++        sophon_steps=0,
++        sophon_pads=0,
++        sophon_limit=0,
++        sophon_force_eos=False,
++        sophon_de=False,
++        sophon_speech_frames=0,
++        pending_text_queue=PendingTextTensorQueue.from_tensor(torch.zeros(queued_rows, HIDDEN)),
++        output_codes=[],
++    )
++
++
++def queue_values(data: types.SimpleNamespace) -> list[float]:
++    return [float(row[0]) for row in data.pending_text_queue]
++
++
++@pytest.fixture
++def mailbox(tmp_path, monkeypatch) -> str:
++    monkeypatch.setenv("SOPHON_TTS_MAILBOX", str(tmp_path))
++    monkeypatch.setenv("SOPHON_TTS_STARVE_WAIT", "0.05")
++    return str(tmp_path)
++
++
++def test_feeder_appends_new_words_then_tts_eos(mailbox: str) -> None:
++    feeder = make_feeder()
++    data = make_data("key000001", fed=len("Hi "), queued_rows=0)
++
++    write_mailbox(mailbox, "key000001", "Hi there friend", False)
++    feeder.before_decode([data], TTS_EOS_ID)
++    # "friend" may still grow, so only "there " is fed.
++    assert queue_values(data) == [5.0]
++    assert data.sophon_fed == len("Hi there ")
++    assert not data.sophon_eos
++
++    write_mailbox(mailbox, "key000001", "Hi there friends.", True)
++    feeder.before_decode([data], TTS_EOS_ID)
++    assert queue_values(data) == [5.0, 8.0, float(TTS_EOS_ID)]
++    assert data.sophon_eos
++
++    # Done is final: later writes are ignored.
++    write_mailbox(mailbox, "key000001", "Hi there friends. More", True)
++    feeder.before_decode([data], TTS_EOS_ID)
++    assert queue_values(data) == [5.0, 8.0, float(TTS_EOS_ID)]
++
++
++def test_feeder_waits_briefly_when_starved_then_pads(mailbox: str) -> None:
++    feeder = make_feeder()
++    data = make_data("key000002", fed=len("Hi "), queued_rows=0)
++    write_mailbox(mailbox, "key000002", "Hi ", False)
++
++    feeder.before_decode([data], TTS_EOS_ID)
++
++    # Nothing new arrived within the starve wait: the step runs on the pad row.
++    assert len(data.pending_text_queue) == 0
++    assert not data.sophon_eos
++    assert data.sophon_pads == 1
++
++
++def test_feeder_forces_eos_on_a_request_that_overruns_its_text(mailbox: str, monkeypatch) -> None:
++    monkeypatch.setenv("SOPHON_TTS_FRAMES_PER_CHAR", "2.0")
++    monkeypatch.setenv("SOPHON_TTS_EOS_SLACK", "10")
++    feeder = make_feeder()
++    text = "Moment, 20 Tage."   # 14 characters + 2 digits counted as 5 each = 24
++    data = make_data("key000003", fed=len("Moment, "), queued_rows=0)
++    data.sophon_pads = 4   # pad frames from earlier starved steps extend the budget
++    write_mailbox(mailbox, "key000003", text, True)
++    budget = int(2.0 * 24) + 10 + 4
++    for _ in range(budget):
++        feeder.before_decode([data], TTS_EOS_ID)
++        assert data.sophon_eos and not data.sophon_force_eos
++    feeder.before_decode([data], TTS_EOS_ID)
++    assert data.sophon_force_eos
++
++
++def test_text_frames_weighs_cjk_and_digits() -> None:
++    assert text_frames("Hi you") == 6.0
++    assert text_frames("好的") == 7.0
++    assert text_frames("1880") == 20.0
++
++
++def test_shape_logits_holds_eos_until_text_is_done_and_read() -> None:
++    codec_eos = 5
++    open_text = make_data("key000004", fed=0, queued_rows=0)
++    unread = make_data("key000005", fed=0, queued_rows=1)
++    unread.sophon_eos = True
++    finished = make_data("key000006", fed=0, queued_rows=0)
++    finished.sophon_eos = True
++    forced = make_data("key000007", fed=0, queued_rows=0)
++    forced.sophon_eos = True
++    forced.sophon_force_eos = True
++    logits = torch.zeros(5, 8)
++
++    # Row 4 is an unmarked request: the caller passes only the marked rows.
++    SophonStreamFeeder.shape_logits(
++        logits,
++        [(0, open_text), (1, unread), (2, finished), (3, forced)],
++        codec_eos,
++    )
++
++    assert torch.isneginf(logits[0, codec_eos])
++    assert torch.isneginf(logits[1, codec_eos])
++    assert logits[2, codec_eos] == 0.0
++    assert logits[3, codec_eos] == 0.0
++    assert torch.isneginf(logits[3, :codec_eos]).all()
++    assert torch.isneginf(logits[3, codec_eos + 1 :]).all()
++    assert torch.equal(logits[4], torch.zeros(8))
++
++
++def test_missing_mailbox_counts_as_complete_once_stale(mailbox: str, monkeypatch) -> None:
++    feeder = make_feeder()
++    data = make_data("key000009", fed=len("Hi "), queued_rows=0)
++
++    feeder.before_decode([data], TTS_EOS_ID)
++    assert not data.sophon_eos
++
++    monkeypatch.setenv("SOPHON_TTS_STALE", "0")
++    feeder.before_decode([data], TTS_EOS_ID)
++    assert data.sophon_eos
++    assert queue_values(data) == [float(TTS_EOS_ID)]
++
++
++class FakeSpeakerModel:
++    speaker_encoder_sample_rate = 24000
++
++    def __init__(self, width: int) -> None:
++        self.width = width
++        self.calls: list[tuple[int, int]] = []
++
++    def extract_speaker_embedding(self, audio, sr: int) -> torch.Tensor:
++        self.calls.append((len(audio), sr))
++        return torch.full((self.width,), 0.5)
++
++
++@pytest.fixture
++def voices(mailbox: str, tmp_path, monkeypatch) -> str:
++    directory = tmp_path / "voices"
++    directory.mkdir()
++    monkeypatch.setenv("SOPHON_VOICES", str(directory))
++    VOICES.cache.clear()
++    return str(directory)
++
++
++def ask_voice(mailbox: str, key: str, name: str) -> None:
++    with open(os.path.join(mailbox, key + ".voice"), "w", encoding="utf-8") as handle:
++        handle.write(name)
++
++
++def test_speaker_encoder_only_for_base_or_sophon_voices(monkeypatch) -> None:
++    monkeypatch.delenv("SOPHON_VOICES", raising=False)
++    assert wants_speaker_encoder("base")
++    assert not wants_speaker_encoder("custom_voice")
++    monkeypatch.setenv("SOPHON_VOICES", "/voices")
++    assert wants_speaker_encoder("custom_voice")
++    assert not wants_speaker_encoder("voice_design")
++
++
++def test_clone_voice_prompt_from_saved_x_vector(mailbox: str, voices: str) -> None:
++    model = FakeSpeakerModel(width=HIDDEN)
++    torch.save(torch.arange(HIDDEN, dtype=torch.float32), os.path.join(voices, "clone_tester.pt"))
++    assert clone_voice_prompt("key000001", model, HIDDEN) is None  # no <key>.voice: built-in voice
++    ask_voice(mailbox, "key000001", "clone_tester\n")
++    prompt = clone_voice_prompt("key000001", model, HIDDEN)
++    assert prompt is not None
++    assert prompt["icl_mode"] == [False] and prompt["ref_code"] == [None]
++    assert prompt["ref_spk_embedding"][0].tolist() == [0.0, 1.0, 2.0, 3.0]
++    # A vector of the wrong width, an unknown voice or a bad name fall back to the built-in voice.
++    assert clone_voice_prompt("key000001", model, HIDDEN + 1) is None
++    ask_voice(mailbox, "key000002", "clone_nobody")
++    assert clone_voice_prompt("key000002", model, HIDDEN) is None
++    ask_voice(mailbox, "key000003", "../../etc/passwd")
++    assert clone_voice_prompt("key000003", model, HIDDEN) is None
++    assert clone_voice_prompt(None, model, HIDDEN) is None
++    assert model.calls == []
++
++
++def test_clone_voice_prompt_embeds_a_recording_once(mailbox: str, voices: str) -> None:
++    soundfile = pytest.importorskip("soundfile")
++    pytest.importorskip("librosa")
++    model = FakeSpeakerModel(width=HIDDEN)
++    soundfile.write(os.path.join(voices, "clone_speaker.wav"), np.zeros(16000 * 15, np.float32), 16000)
++    soundfile.write(os.path.join(voices, "clone_shorty.wav"), np.zeros(8000, np.float32), 16000)
++    ask_voice(mailbox, "key000004", "clone_speaker")
++    ask_voice(mailbox, "key000005", "clone_shorty")
++    first = clone_voice_prompt("key000004", model, HIDDEN)
++    again = clone_voice_prompt("key000004", model, HIDDEN)
++    assert first is not None and again is not None
++    # The first 12 s, resampled to the encoder's rate, embedded once (cached by path and mtime).
++    assert model.calls == [(24000 * 12, 24000)]
++    assert clone_voice_prompt("key000005", model, HIDDEN) is None
++
++
++def test_ready_piece_keeps_numbers_and_abbreviations_whole() -> None:
++    # A comma or period inside a token is no word end while the text is open.
++    assert ready_piece("rund 1,127", False, 0, 0) == ("rund ", len("rund "))
++    assert ready_piece("Das ist z.B. gut", False, 0, 0) == ("Das ist z.B. ", len("Das ist z.B. "))
++
++
++def test_feeder_feeds_german_spoken_forms(mailbox: str) -> None:
++    feeder = make_feeder()
++    data = make_data("key000003", fed=len("Es "), queued_rows=0)
++    data.sophon_de = True
++    pieces = []
++    feeder.tokenize = lambda piece: pieces.append(piece) or [1]
++    write_mailbox(mailbox, "key000003", "Es sind 384.400 Kilometer und z. B. 3", False)
++    feeder.before_decode([data], TTS_EOS_ID)
++    # The number waits for its next word, "z." for "B."; the cursor stays in written-text characters.
++    assert pieces == ["sind dreihundertvierundachtzigtausend vierhundert Kilometer und "]
++    assert data.sophon_fed == len("Es sind 384.400 Kilometer und ")
++    write_mailbox(mailbox, "key000003", "Es sind 384.400 Kilometer und z. B. 3 °C.", True)
++    feeder.before_decode([data], TTS_EOS_ID)
++    assert pieces[-1] == "zum Beispiel 3 Grad Celsius."
+diff --git a/tests/unit_test/qwen3_tts/test_speak_de.py b/tests/unit_test/qwen3_tts/test_speak_de.py
+new file mode 100644
+index 0000000..d81c927
+--- /dev/null
++++ b/tests/unit_test/qwen3_tts/test_speak_de.py
+@@ -0,0 +1,85 @@
++# SPDX-License-Identifier: Apache-2.0
++"""German spoken forms for the Qwen3-TTS talker (speak_de)."""
++
++from __future__ import annotations
++
++import re
++
++import pytest
++import torch
++
++from sglang_omni.models.qwen3_tts import speak_de
++from sglang_omni.models.qwen3_tts.sophon_stream import SophonStreamFeeder, ready_piece
++
++CASES = [
++    ("Die Antwort ist also etwa 384.400 Kilometer.", "Die Antwort ist also etwa dreihundertvierundachtzigtausend vierhundert Kilometer."),
++    ("insgesamt 1,127 Milliarden Aktien", "insgesamt eins Komma eins zwei sieben Milliarden Aktien"),
++    ("Er ist 1,80 m groß.", "Er ist eins Komma achtzig Meter groß."),
++    ("1880 hat Edison, aber Swan baute 1878 schon eine.", "achtzehnhundertachtzig hat Edison, aber Swan baute achtzehnhundertachtundsiebzig schon eine."),
++    ("Das ergibt 1600 minus 9, also 1591.", "Das ergibt tausendsechshundert minus 9, also tausendfünfhunderteinundneunzig."),
++    ("Am 8. September 2026 war es.", "Am achten September zweitausendsechsundzwanzig war es."),
++    ("Das war am 12.12.2026.", "Das war am zwölften Dezember zweitausendsechsundzwanzig."),
++    ("1. Wasser auf ca. 70–80 °C erhitzen. 2. 1–2 Löffel.", "Erstens, Wasser auf circa 70 bis 80 Grad Celsius erhitzen. Zweitens, 1 bis 2 Löffel."),
++    ("Realteil 1/2 und 3/4 davon", "Realteil ein halb und drei Viertel davon"),
++    ("Draußen sind es −5 °C.", "Draußen sind es minus 5 Grad Celsius."),
++    ("Der Börsengang brachte 75 Mrd. $ bei 135 $.", "Der Börsengang brachte 75 Milliarden Dollar bei 135 Dollar."),
++    ("Der Preis ist 4,99 € und $75.", "Der Preis ist 4 Euro neunundneunzig und 75 Dollar."),
++    ("ein 400-MW-Projekt", "ein 400-Megawatt-Projekt"),
++    ("Das ist z. B. ggf. gut, bzw. d. h. so.", "Das ist zum Beispiel gegebenenfalls gut, beziehungsweise das heißt so."),
++    ("3 + 4 = 7", "3 plus 4 gleich 7"),
++    ("Der Zug fährt um 14:30 Uhr.", "Der Zug fährt um 14:30 Uhr."),
++    ("Fußball 2-1 und die 4-7-8-Atmung", "Fußball 2-1 und die 4-7-8-Atmung"),
++    ("Die 1 Mio. Euro", "Die eine Million Euro"),
++]
++
++
++@pytest.mark.parametrize("text,spoken", CASES)
++def test_normalize(text: str, spoken: str) -> None:
++    assert speak_de.normalize(text) == spoken
++
++
++def test_cardinal_and_year() -> None:
++    assert speak_de.cardinal(1) == "eins"
++    assert speak_de.cardinal(21) == "einundzwanzig"
++    assert speak_de.cardinal(101) == "hunderteins"
++    assert speak_de.cardinal(2000000) == "zwei Millionen"
++    assert speak_de.cardinal(1000000) == "eine Million"
++    assert speak_de.year(1999) == "neunzehnhundertneunundneunzig"
++    assert speak_de.year(2026) == "zweitausendsechsundzwanzig"
++
++
++@pytest.mark.parametrize("text", [text for text, _ in CASES])
++def test_streamed_feeding_reads_like_the_whole_text(text: str) -> None:
++    """Writing token by token and feeding what ready_piece allows gives the spoken form of the whole text."""
++    for tokens in (re.findall(r"\d|\s+|[^\W\d]+|.", text), re.findall(r"\d{1,3}|\s*[^\W\d]+|.", text)):
++        written, fed, out = "", 0, []
++        for token in tokens:
++            written += token
++            piece, fed = ready_piece(written, False, fed, 0, speak_de.spans(written))
++            out.append(piece)
++        out.append(ready_piece(written, True, fed, len(written), speak_de.spans(written))[0])
++        assert "".join(out) == speak_de.normalize(text)
++
++
++def test_wants_only_german() -> None:
++    assert speak_de.wants("German") and speak_de.wants("de")
++    assert not speak_de.wants("English") and not speak_de.wants("auto")
++
++
++def _data(codes: list[int]):
++    import types
++
++    return types.SimpleNamespace(
++        sophon_key="k", sophon_force_eos=False, output_codes=[torch.tensor([c, 0, 0]) for c in codes]
++    )
++
++
++def test_end_on_silence_needs_a_quiet_window() -> None:
++    silence = torch.tensor([1657, 1995])
++    room_tone = _data([5, 6, 7] + [164] * 8)          # one id repeated: a voice's own room tone
++    probed = _data([5, 6, 7] + [1657, 1995] * 4)       # probed silence ids
++    speech = _data([5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
++    almost = _data([5, 6, 7] + [164] * 6 + [9, 10])     # two non-quiet frames
++    SophonStreamFeeder.end_on_silence([room_tone, probed, speech, almost], silence, 8)
++    assert room_tone.sophon_force_eos and probed.sophon_force_eos
++    assert not speech.sophon_force_eos and not almost.sophon_force_eos
+diff --git a/tests/unit_test/serve/test_speech_ws.py b/tests/unit_test/serve/test_speech_ws.py
+index e6851b4..97775d4 100644
+--- a/tests/unit_test/serve/test_speech_ws.py
++++ b/tests/unit_test/serve/test_speech_ws.py
+@@ -350,6 +350,70 @@ def test_speech_websocket_streams_sentences_as_binary_frames() -> None:
+     assert client_impl.generated_prompts == ["Hello.", "Second"]
+ 
+ 
++def test_speech_websocket_split_none_synthesizes_whole_text_at_done() -> None:
++    client_impl = StreamingSpeechClient()
++    client = TestClient(create_app(client_impl, model_name="tts"))
++
++    with client.websocket_connect("/v1/audio/speech/stream") as websocket:
++        websocket.send_json(
++            {
++                "type": "session.config",
++                "session": {
++                    "response_format": "pcm",
++                    "stream_audio": True,
++                    "split_granularity": "none",
++                },
++            }
++        )
++        assert websocket.receive_json()["type"] == "session.configured"
++
++        websocket.send_json({"type": "input.text", "text": "Hello. Second"})
++        websocket.send_json({"type": "input.text", "text": " part."})
++        websocket.send_json({"type": "input.done"})
++        start = websocket.receive_json()
++        assert start["type"] == "audio.start"
++        assert start["sentence_text"] == "Hello. Second part."
++        assert websocket.receive_bytes()
++        assert websocket.receive_json()["type"] == "audio.done"
++        session_done = websocket.receive_json()
++        assert session_done["type"] == "session.done"
++        assert session_done["total_sentences"] == 1
++
++    assert client_impl.generated_prompts == ["Hello. Second part."]
++
++
++def test_speech_websocket_split_none_keeps_session_open_after_done() -> None:
++    client_impl = StreamingSpeechClient()
++    client = TestClient(create_app(client_impl, model_name="tts"))
++
++    with client.websocket_connect("/v1/audio/speech/stream") as websocket:
++        websocket.send_json(
++            {
++                "type": "session.config",
++                "session": {
++                    "response_format": "pcm",
++                    "stream_audio": True,
++                    "split_granularity": "none",
++                },
++            }
++        )
++        assert websocket.receive_json()["type"] == "session.configured"
++
++        for index, text in enumerate(["First synthesis.", "Second synthesis."]):
++            websocket.send_json({"type": "input.text", "text": text})
++            websocket.send_json({"type": "input.done"})
++            start = websocket.receive_json()
++            assert start["type"] == "audio.start"
++            assert start["sentence_text"] == text
++            assert websocket.receive_bytes()
++            assert websocket.receive_json()["type"] == "audio.done"
++            session_done = websocket.receive_json()
++            assert session_done["type"] == "session.done"
++            assert session_done["total_sentences"] == index + 1
++
++    assert client_impl.generated_prompts == ["First synthesis.", "Second synthesis."]
++
++
+ def test_speech_websocket_commit_flushes_segments_without_closing() -> None:
+     client_impl = StreamingSpeechClient()
+     client = TestClient(create_app(client_impl, model_name="tts"))

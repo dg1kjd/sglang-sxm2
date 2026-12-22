@@ -7,6 +7,7 @@ import numpy as np
 import tqdm
 
 from sglang.srt.disaggregation.mode import FAKE_BOOTSTRAP_HOST
+from sglang.srt.entrypoints.warmups.unlimited_ocr_v2 import unlimited_ocr_v2_warmup
 from sglang.srt.managers.io_struct import GenerateReqInput
 from sglang.srt.runtime_context import get_exec
 
@@ -15,7 +16,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__file__)
 
-_warmup_registry = {}
+_warmup_registry = {"unlimited_ocr_v2": unlimited_ocr_v2_warmup}
 # Warmups that only send generate requests, which Rust-server mode runs through
 # its listener (`rust_server.warmups`); the others need the TokenizerManager.
 _rust_server_warmups = set()
@@ -203,7 +204,7 @@ async def prefix_reuse(disaggregation_mode: str, tokenizer_manager: TokenizerMan
     chunk = tokenizer_manager.server_args.chunked_prefill_size
     if not chunk or chunk <= 0:
         chunk = 2048
-    context_len = tokenizer_manager.context_len
+    context_len = tokenizer_manager.model_config.context_len
     prompt_len = min(chunk + chunk // 2, context_len // 2)
     prompt = np.random.randint(1, 1024, size=[prompt_len]).tolist()
     follow_up_len = min(256, context_len // 4)

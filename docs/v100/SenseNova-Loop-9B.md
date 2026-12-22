@@ -82,7 +82,7 @@ Uncached prefill runs at 5.2–5.7k tok/s up to 42k tokens (16.5k in 2.9 s, 42.5
 - Retrieval with thinking off: 6 of 6 random values at 45.8k and 93.8k tokens, 5 of 6 at 63.8k. When the values follow a pattern (`i*7 mod 1000`), the model computes them instead of looking them up and fails at 42k.
 - Logprobs against the Hugging Face reference in fp32: mean difference 0.003–0.005 nats per token on four prompts; greedy output equals the reference in fp16.
 
-**Images.** A 2048×1536 image (3,114 prompt tokens) answers in 1.1 s, a 3840×2160 image (8,202 tokens) in 4.2 s. Six of six test images were read correctly.
+**Images.** A 2048×1536 image (3,114 prompt tokens) answers in 1.1 s, a 3840×2160 image (8,202 tokens) in 4.2 s. Six of six test images were read correctly. Since 2026-12-22 encoded pictures are kept in host memory (512 MB per card), so larger ones work well too: 4032×3024 (11,886 tokens) 7.2 s, 4096×4096 (16,426 tokens) 12.6 s (it was 50 s), and a 32 s video at 1280×720 (11,962 tokens) 3.8 s. The KV pool is 860,048 tokens with this setting.
 
 ## Reference recipe
 

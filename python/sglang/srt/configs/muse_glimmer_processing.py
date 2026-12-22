@@ -24,6 +24,9 @@ from transformers.image_processing_backends import TorchvisionBackend
 from transformers.image_processing_utils import BatchFeature
 from transformers.image_transforms import group_images_by_shape, reorder_images
 from transformers.image_utils import PILImageResampling, SizeDict
+from transformers.models.muse_glimmer.video_processing_muse_glimmer import (
+    MuseGlimmerVideoProcessor,
+)
 from transformers.processing_utils import ImagesKwargs, MultiModalData, ProcessorMixin
 from transformers.utils import TensorType
 from transformers.utils.constants import IMAGENET_STANDARD_MEAN, IMAGENET_STANDARD_STD
@@ -220,20 +223,26 @@ class MuseGlimmerImageProcessor(TorchvisionBackend):
 
 
 class MuseGlimmerProcessor(ProcessorMixin):
-    """Expands one ``<|patch|>`` placeholder into an image's patch-token run."""
+    """Expands one ``<|patch|>`` or ``<|video|>`` placeholder into its token run."""
 
     def __init__(
         self,
         image_processor=None,
+        video_processor=None,
         tokenizer=None,
         chat_template=None,
         **kwargs,
     ):
         self.image_token = "<|patch|>"
         self.image_token_id = tokenizer.convert_tokens_to_ids(self.image_token)
+        self.image_start_token = "<|image_start|>"
+        self.image_end_token = "<|image_end|>"
+        self.video_token = "<|video|>"
+        self.video_token_id = tokenizer.convert_tokens_to_ids(self.video_token)
 
         super().__init__(
             image_processor=image_processor,
+            video_processor=video_processor,
             tokenizer=tokenizer,
             chat_template=chat_template,
         )
@@ -250,11 +259,17 @@ class MuseGlimmerProcessor(ProcessorMixin):
             revision=revision,
             use_fast=use_fast,
         )
+        processor_config = _load_processor_config(
+            pretrained_model_name_or_path, revision
+        )
         image_processor = MuseGlimmerImageProcessor(
-            **_load_image_processor_kwargs(pretrained_model_name_or_path, revision)
+            **_sub_processor_kwargs(processor_config, "image_processor")
         )
         return cls(
             image_processor=image_processor,
+            video_processor=make_video_processor(
+                _sub_processor_kwargs(processor_config, "video_processor")
+            ),
             tokenizer=tokenizer,
             chat_template=tokenizer.chat_template,
         )
@@ -264,7 +279,24 @@ class MuseGlimmerProcessor(ProcessorMixin):
         num_image_tokens = (
             image_inputs["image_grid_thw"][image_idx].prod() // merge_length
         )
-        return self.image_token * num_image_tokens
+        return (
+            self.image_start_token
+            + self.image_token * num_image_tokens
+            + self.image_end_token
+        )
+
+    def replace_video_token(self, video_inputs: dict, video_idx: int, **kwargs) -> str:
+        """``Time: <seconds>s`` and the token run of every frame group."""
+        grid_t, grid_h, grid_w = video_inputs["video_grid_thw"][video_idx].tolist()
+        tokens_per_group = grid_h * grid_w // self.video_processor.merge_size**2
+        timestamps = video_inputs["video_metadata"][video_idx].timestamps
+        group_step = self.video_processor.temporal_patch_size
+        groups = [
+            f"Time: {timestamps[group * group_step]:.1f}s"
+            + self.video_token * tokens_per_group
+            for group in range(grid_t)
+        ]
+        return "<|vid_start|>" + "<|vid_frame_separator|>".join(groups) + "<|vid_end|>"
 
     def _get_num_multimodal_tokens(self, image_sizes=None, **kwargs):
         """Placeholder counts per image, without running the image processor."""
@@ -284,8 +316,22 @@ class MuseGlimmerProcessor(ProcessorMixin):
         return MultiModalData(**vision_data)
 
 
-def _load_image_processor_kwargs(model_path: str, revision: Optional[str]) -> dict:
-    """Read the image_processor block from processor_config.json."""
+def make_video_processor(config: dict) -> MuseGlimmerVideoProcessor:
+    """The video processor for one ``video_processor`` block.
+
+    Glimmer 1.5 averages ``sqrt(video_compression_ratio)`` patches per side after
+    the tower, on top of the pixel shuffle. For the frame size and the token count
+    both are one merge step of the product.
+    """
+    config = dict(config)
+    pool_size = math.isqrt(config.pop("video_compression_ratio", 1))
+    merge_size = config.pop("merge_size", MuseGlimmerVideoProcessor.merge_size)
+    # The frame times go into the prompt.
+    config["return_metadata"] = True
+    return MuseGlimmerVideoProcessor(merge_size=merge_size * pool_size, **config)
+
+
+def _load_processor_config(model_path: str, revision: Optional[str]) -> dict:
     local = os.path.join(model_path, PROCESSOR_CONFIG_NAME)
     config_file = (
         local
@@ -293,10 +339,12 @@ def _load_image_processor_kwargs(model_path: str, revision: Optional[str]) -> di
         else cached_file(model_path, PROCESSOR_CONFIG_NAME, revision=revision)
     )
     with open(config_file) as f:
-        config = json.load(f)
-    image_processor_config = config.get("image_processor", {})
+        return json.load(f)
+
+
+def _sub_processor_kwargs(processor_config: dict, name: str) -> dict:
     return {
         key: value
-        for key, value in image_processor_config.items()
-        if key != "image_processor_type"
+        for key, value in processor_config.get(name, {}).items()
+        if key != f"{name}_type"
     }

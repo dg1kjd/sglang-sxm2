@@ -5,7 +5,9 @@
     python -I scripts/fetch_weights_v100.py --check <model> <dir>  check an existing <dir>
     python -I scripts/fetch_weights_v100.py --list                 models, repos, sizes
 
-<model> is a key of v100_weights.json (glm53, qwen38, dsv41, hy4, h3, sensenova, qwen4, qwen4-nvfp4, qwen4-dflash2).
+<model> is a key of v100_weights.json (glm53, qwen38, dsv41, hy4, h3, sensenova, qwen4, qwen4-nvfp4, qwen4-dflash2,
+glimmer15, glimmer15-dflash2, sophon, sophon-4bit, sophon-voice, sophon-dflash2,
+sophon-asr).
 The serve scripts run the download when SGLANG_V100_FETCH_WEIGHTS=1 and their
 model directory does not exist; the Docker services set that by default.
 
@@ -45,6 +47,7 @@ def repo_files(entry: dict) -> dict:
     """path -> (size, blob_id) of every file at the pinned revision."""
     from huggingface_hub import HfApi
     from huggingface_hub.errors import (
+        EntryNotFoundError,
         GatedRepoError,
         RepositoryNotFoundError,
         RevisionNotFoundError,
@@ -60,8 +63,13 @@ def repo_files(entry: dict) -> dict:
             f"{repo} is gated: accept its terms on https://huggingface.co/{repo}, "
             "then set HF_TOKEN or run `hf auth login`"
         )
-    except RevisionNotFoundError:
-        die(f"{repo} has no revision {rev}")
+    except (RevisionNotFoundError, EntryNotFoundError):
+        # After a history rewrite the hub answers "entry not found" for some old revisions.
+        die(
+            f"{repo} no longer has revision {rev}: its owner rewrote or removed it. "
+            "A newer version of this repository may pin another one (git pull). "
+            "Files you already have at that revision keep working."
+        )
     except RepositoryNotFoundError:
         die(
             f"{repo} not found (a gated or private repo also needs HF_TOKEN or `hf auth login`)"

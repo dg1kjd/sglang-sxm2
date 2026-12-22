@@ -66,7 +66,22 @@ the installer fetches them at pinned revisions.
   TileLang -- the sm70 attention and GDN kernels build on TileLang
     https://github.com/tile-ai/tilelang
 
-Patches under patches/ are modifications to the above projects, distributed
+  sglang-omni -- serves the voice of the Sophon voice assistant (patched for
+    Volta; see scripts/sophon/sglang-omni-v100.patch)
+    https://github.com/sgl-project/sglang-omni
+    Apache License 2.0
+
+  Sophon-Realtime v2 -- its realtime gateway, which scripts/sophon/gateway_patch.py
+    changes in place; that script quotes the lines it replaces
+    https://huggingface.co/adventists-ai/Sophon-Realtime-v2-29B
+    Apache License 2.0
+
+  SearXNG -- web search for the voice assistant, run unmodified as its own
+    process; scripts/sophon/setup_voice.sh fetches it
+    https://github.com/searxng/searxng
+    GNU Affero General Public License v3.0
+
+Patches under patches/ and scripts/sophon/ are modifications to the above projects, distributed
 under this repository's Apache 2.0 license, and are only meaningful when applied
 to the upstream sources they name.
 

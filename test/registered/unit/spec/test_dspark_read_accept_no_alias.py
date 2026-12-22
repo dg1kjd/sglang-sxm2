@@ -18,23 +18,22 @@ from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
-_FIELDS = (
-    "correct_len",
-    "bonus",
-    "cap_trim_lens",
-    "commit_lens",
-    "new_seq_lens",
-    "out_tokens",
-)
+# BlockAccept field -> the epilogue buffer the in-graph accept writes.
+_FIELDS = {
+    "num_correct_drafts": "num_correct_drafts_buf",
+    "bonus_tokens": "bonus_buf",
+    "cap_trim_lens": "cap_trim_lens_buf",
+    "accept_lens": "accept_lens_buf",
+    "new_seq_lens": "new_seq_lens_buf",
+    "tokens": "out_tokens_buf",
+}
 
 
 def _epilogue(max_bs: int = 8, width: int = 6) -> DsparkVerifyEpilogue:
     ep = DsparkVerifyEpilogue.__new__(DsparkVerifyEpilogue)
-    for name in _FIELDS:
-        shape = (max_bs, width) if name == "out_tokens" else (max_bs,)
-        setattr(
-            ep, f"{name}_buf", torch.arange(int(torch.Size(shape).numel())).view(shape)
-        )
+    for name, buf in _FIELDS.items():
+        shape = (max_bs, width) if name == "tokens" else (max_bs,)
+        setattr(ep, buf, torch.arange(int(torch.Size(shape).numel())).view(shape))
     return ep
 
 
@@ -42,8 +41,8 @@ class TestDsparkReadAcceptNoAlias(unittest.TestCase):
     def test_outputs_do_not_share_storage_with_the_buffers(self):
         ep = _epilogue()
         outs = ep.read_accept(4)
-        for name in _FIELDS:
-            buf = getattr(ep, f"{name}_buf")
+        for name, buf_name in _FIELDS.items():
+            buf = getattr(ep, buf_name)
             out = getattr(outs, name)
             self.assertEqual(out.shape[0], 4, name)
             self.assertNotEqual(
@@ -56,8 +55,8 @@ class TestDsparkReadAcceptNoAlias(unittest.TestCase):
         ep = _epilogue()
         outs = ep.read_accept(4)
         expected = {name: getattr(outs, name).clone() for name in _FIELDS}
-        for name in _FIELDS:  # the next verify replay overwrites every buffer
-            getattr(ep, f"{name}_buf").fill_(-1)
+        for buf_name in _FIELDS.values():  # the next verify replay overwrites them
+            getattr(ep, buf_name).fill_(-1)
         for name in _FIELDS:
             self.assertTrue(torch.equal(getattr(outs, name), expected[name]), name)
 

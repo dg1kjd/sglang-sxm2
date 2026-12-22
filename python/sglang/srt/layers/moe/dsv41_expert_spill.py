@@ -1489,6 +1489,13 @@ def _attach_host_gemv_bases(moe: nn.Module) -> bool:
     return True
 
 
+def _moe_swiglu_limit(moe: nn.Module):
+    """The layer's swiglu_limit (DSV4.1-Flash: 10); the host GEMV clamps with it
+    as the GPU paths do."""
+    config = getattr(moe, "moe_runner_config", None)
+    return None if config is None else config.swiglu_limit
+
+
 def _host_gemv_decode_ready(moe: nn.Module) -> bool:
     from sglang.kernels.ops.moe.sm70_dsv41_spill_host_gemv import (
         host_gemv_start,
@@ -1500,7 +1507,7 @@ def _host_gemv_decode_ready(moe: nn.Module) -> bool:
     if getattr(moe, "_dsv41_host_gemv_bases", None) is None:
         if _cuda_graph_capturing() or not _attach_host_gemv_bases(moe):
             return False
-    return host_gemv_start()
+    return host_gemv_start(swiglu_limit=_moe_swiglu_limit(moe))
 
 
 def spill_request_host_gemv(
@@ -1927,7 +1934,9 @@ def maybe_spill_model_routed_experts(model: nn.Module) -> Optional[RoutedExpertS
                     "DSV4.1 D4-H host GEMV off (SGLANG_DSV41_HOST_GEMV=0); "
                     "decode uses D4-G landing"
                 )
-            elif sm70_dsv41_host_gemv_available() and host_gemv_start():
+            elif sm70_dsv41_host_gemv_available() and host_gemv_start(
+                swiglu_limit=_moe_swiglu_limit(moes[0])
+            ):
                 logger.info(
                     "DSV4.1 D4-H host GEMV: %d/%d layers, %d CPU threads "
                     "(SGLANG_DSV41_HOST_GEMV=0 restores D4-G landing)",

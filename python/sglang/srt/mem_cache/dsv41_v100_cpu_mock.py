@@ -283,6 +283,8 @@ def check_sm70_fail_closed(lines: List[str]) -> Optional[int]:
             page_size=64,
             candidate_topk_blocks=1,
             candidate_block_size=64,
+            # Only the backend types are checked here; nothing selects.
+            selector=object(),
         )
         if not isinstance(prefill, DenseBlocksBackend) or not isinstance(
             decode, DenseBlocksBackend

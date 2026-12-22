@@ -1,0 +1,40 @@
+# SearXNG for Sophon's thought LLM (the gateway's web_search tool). Local only (127.0.0.1), JSON API only.
+# Kept small on purpose:
+# - two engines, DuckDuckGo and Bing (a second engine keeps search working when one answers with a CAPTCHA): no Google CSE (third-party CSE id), and no other engine (SearXNG loads every engine that is not
+#   removed, and a "!shortcut" in the query could pick any of the ~258, torrent sites included);
+# - an engine that answers with a CAPTCHA is suspended for 5 minutes (default 1 h);
+# - no plugins (the tracker-URL plugin fetches a rule list from a CDN at start), no autocomplete, no HTML UI, no debug.
+# The secret key comes from SEARXNG_SECRET (the serve script makes one per start; the launch also clears the environment).
+use_default_settings:
+  engines:
+    keep_only:
+      - duckduckgo
+      - bing
+engines:
+  - name: bing
+    disabled: false
+general:
+  debug: false
+  instance_name: "sophon-search"
+  enable_metrics: false
+search:
+  suspended_times:
+    SearxEngineCaptcha: 300
+    SearxEngineAccessDenied: 180
+    SearxEngineTooManyRequests: 180
+  safe_search: 0
+  autocomplete: ""
+  default_lang: "auto"
+  formats:
+    - json
+server:
+  port: 8005
+  bind_address: "127.0.0.1"
+  limiter: false
+  public_instance: false
+  image_proxy: false
+  secret_key: "set-by-SEARXNG_SECRET"
+outgoing:
+  request_timeout: 2.0
+  max_request_timeout: 4.0
+plugins: {}

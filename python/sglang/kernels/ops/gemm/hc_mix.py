@@ -481,14 +481,15 @@ _deterministic_inference_cached = None
 def _deterministic_inference() -> bool:
     global _deterministic_inference_cached
     if _deterministic_inference_cached is None:
-        try:
-            from sglang.srt.server_args import get_global_server_args
+        from sglang.srt.runtime_context import get_context, get_exec
 
-            _deterministic_inference_cached = bool(
-                get_global_server_args().enable_deterministic_inference
-            )
-        except Exception:
-            _deterministic_inference_cached = False
+        # Before the runtime config is published there is nothing to read yet;
+        # answer without caching so a later call sees the real setting.
+        if not get_context().is_config_namespace_published("exec"):
+            return False
+        _deterministic_inference_cached = bool(
+            get_exec().deterministic.enable_deterministic_inference
+        )
     return _deterministic_inference_cached
 
 
