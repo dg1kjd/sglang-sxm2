@@ -5,7 +5,9 @@ import copy
 import unittest
 from types import SimpleNamespace
 
-from sglang.srt.entrypoints.openai import encoding_dsv41
+from sglang.srt.entrypoints.anthropic.protocol import AnthropicMessagesRequest
+from sglang.srt.entrypoints.anthropic.serving import AnthropicServing
+from sglang.srt.entrypoints.openai import chat_encoding_adapters, encoding_dsv41
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
 
@@ -272,6 +274,21 @@ class TestDsv41AdapterRegistry(CustomTestCase):
                 registry.build_chat_encoding_adapter(self._context(_CharTokenizer()))
 
 
+class TestAdapterInterface(CustomTestCase):
+    def test_adapter_has_every_interface_member(self):
+        """The handlers read these members on every request, so a member missing
+        here turns all requests of that route into errors."""
+        interface = chat_encoding_adapters.ChatEncodingAdapter
+        members = {
+            name
+            for name in {*vars(interface), *interface.__annotations__}
+            if not name.startswith("_")
+        }
+        self.assertIn("native_encoder", members)
+        adapter = _adapter()
+        self.assertEqual({m for m in members if not hasattr(adapter, m)}, set())
+
+
 class TestDsv41AdapterEncode(CustomTestCase):
     def test_system_message_only_hosts_request_tools(self):
         adapter = _adapter()
@@ -446,6 +463,34 @@ class TestDsv41Handler(CustomTestCase):
                 messages, thinking_mode="thinking", reasoning_effort="high"
             ),
         )
+
+    def test_messages_requests_convert_to_chat_requests(self):
+        """Claude Code sends /v1/messages; every such request reads native_encoder."""
+        chat = self._serving()
+        self.assertFalse(chat.native_tool_loading)
+
+        request = AnthropicMessagesRequest(
+            model="dummy",
+            max_tokens=16,
+            system="Be brief.",
+            messages=[{"role": "user", "content": "hi"}],
+            tools=[
+                {
+                    "name": "Read",
+                    "description": "Read a file",
+                    "input_schema": {
+                        "type": "object",
+                        "properties": {"path": {"type": "string"}},
+                        "required": ["path"],
+                    },
+                }
+            ],
+        )
+        converted = AnthropicServing(chat)._convert_to_chat_completion_request(request)
+        self.assertEqual([tool.function.name for tool in converted.tools], ["Read"])
+        prompt = _decode(chat._process_messages(converted, True).prompt_ids)
+        self.assertIn("Be brief.", prompt)
+        self.assertIn('"name": "Read"', prompt)
 
 
 if __name__ == "__main__":

@@ -75,6 +75,8 @@ class DeepSeekV41ChatEncodingAdapter:
     renders_response_format = False
     uncounted_prompt_tokens = 0
     wire = OPENAI_CHAT_WIRE
+    # Messages and Responses requests go through the chat rendering.
+    native_encoder = None
 
     def __init__(
         self,
