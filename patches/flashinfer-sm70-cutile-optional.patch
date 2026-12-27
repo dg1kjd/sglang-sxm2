@@ -1,0 +1,16 @@
+diff --git a/flashinfer/comm/all_gather_matmul/all_gather_matmul.py b/flashinfer/comm/all_gather_matmul/all_gather_matmul.py
+index cd6fb6f..c47133c 100644
+--- a/flashinfer/comm/all_gather_matmul/all_gather_matmul.py
++++ b/flashinfer/comm/all_gather_matmul/all_gather_matmul.py
+@@ -53,7 +53,10 @@ import torch
+ import torch.distributed as dist
+ 
+ from flashinfer.utils import register_custom_op
+-from .all_gather_matmul_cutile import all_gather_matmul_cutile
++try:  # cuTile backend is Blackwell-only; cuda.tile is an optional CUDA-13 module
++    from .all_gather_matmul_cutile import all_gather_matmul_cutile
++except ImportError:  # SM < 100 routes to the Triton path; this name is never reached
++    all_gather_matmul_cutile = None
+ from .all_gather_matmul_triton import all_gather_matmul_triton
+ 
+ 

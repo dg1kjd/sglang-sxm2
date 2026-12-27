@@ -229,7 +229,8 @@ FLASHINFER_DIR="$DEPS_ROOT/flashinfer-sm70"
 prepare_patched_repo \
   FlashInfer https://github.com/haohervchb/flashinfer.git \
   "$FLASHINFER_REV" "$FLASHINFER_DIR" \
-  "$REPO_ROOT/patches/flashinfer-sm70.patch"
+  "$REPO_ROOT/patches/flashinfer-sm70.patch" \
+  "$REPO_ROOT/patches/flashinfer-sm70-cutile-optional.patch"
 log "Installing the proven FlashInfer SM70 source"
 python -m pip uninstall -y flashinfer-python flashinfer-cubin || true
 python -m pip install --no-deps --no-build-isolation -e "$FLASHINFER_DIR"
