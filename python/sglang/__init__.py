@@ -1,5 +1,40 @@
 """SGLang public API."""
 
+# torchao logs one WARNING at import when torch predates the build its C++
+# extensions were compiled for (torchao/__init__.py:82-83). On Volta that skip
+# is the only correct outcome: the extensions that ship are
+# _C_cutlass_90a.abi3.so (SM90 warp-specialised FP8 GEMM) and _C_mxfp8
+# (sm_100/sm_120), and neither contains any sm_70 code at all -- SM70/sm_70/
+# Volta occur zero times in either, the oldest ISA tag present being
+# SM75_U16x8_LDSM_T (ldmatrix, Turing+). The line is emitted once per process,
+# main plus every TP/tokenizer subprocess, at the moment transformers pulls
+# torchao in, so it has to be handled at the earliest point in the process:
+# this module is the first thing every sglang process executes. Only this one
+# message is dropped; every other torchao warning still surfaces.
+import logging as _logging
+
+
+class _TorchaoExtensionSkipFilter(_logging.Filter):
+    """Drop torchao's cpp-extension-skip notice; keep every other record."""
+
+    _DROP = "Skipping import of cpp extensions"
+
+    def filter(self, record):
+        try:
+            message = record.getMessage()
+        except Exception:
+            # A formatter failure must never silence the logger wholesale.
+            return True
+        return self._DROP not in message
+
+
+if not any(
+    isinstance(f, _TorchaoExtensionSkipFilter)
+    for f in _logging.getLogger("torchao").filters
+):
+    _logging.getLogger("torchao").addFilter(_TorchaoExtensionSkipFilter())
+del _logging
+
 import platform as _platform
 import sys as _sys
 
