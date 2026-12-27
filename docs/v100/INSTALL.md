@@ -143,7 +143,8 @@ Upstream FlashInfer does not build for Volta. The port carries a patch:
 
 ```bash
 export SGLANG_V100_DEPS_DIR=~/.cache/sglang-v100-sources
-# clone at the pinned revision, apply patches/flashinfer-sm70.patch, then:
+# clone at the pinned revision, apply patches/flashinfer-sm70.patch and
+# patches/flashinfer-sm70-cutile-optional.patch (the cuTile guard), then:
 pip install --no-deps --no-build-isolation -e "$SGLANG_V100_DEPS_DIR/flashinfer-sm70"
 ```
 
